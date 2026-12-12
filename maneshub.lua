@@ -1,0 +1,3581 @@
+-- maneshub | combat | updated for the 2026-12-05 build (new place file diff)
+-- made by manepough | maneshub
+
+local K = {}
+
+K.windcharge_id = "wind_charge"
+K.spear_id = "netherite_spear"
+K.lunge_speed = 0.1
+K.lunge_locked = false
+K.lunge_debounce = false
+K.cobwebLocked = false
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LP = Players.LocalPlayer
+
+local env = (getgenv and getgenv()) or _G
+if env.ManeClientUnload then pcall(env.ManeClientUnload) end
+
+local connections = {}
+local function track(conn)
+    table.insert(connections, conn)
+    return conn
+end
+
+-- module map for the 2026-11-29 build, from dump c27578 (Minecraft_smp_ffa_scripts_c27578.txt)
+-- [path | build 2026-11-29 dump c27578 | read from dump, not yet confirmed live]
+local Client = LP:WaitForChild("PlayerScripts"):WaitForChild("Client")
+local Shared = ReplicatedStorage:WaitForChild("GameShared")
+
+local function resolveModule(root, path)
+    local parts = {}
+    for part in path:gmatch("[^%.]+") do table.insert(parts, part) end
+    local node = root
+    for _, part in ipairs(parts) do
+        node = node and node:WaitForChild(part, 8)
+        if not node then break end
+    end
+    if not node or not node:IsA("ModuleScript") then
+        node = nil
+        local want = parts[#parts]
+        for _, inst in ipairs(root:GetDescendants()) do
+            if inst.Name == want and inst:IsA("ModuleScript") then
+                node = inst
+                break
+            end
+        end
+    end
+    if not node then
+        error("maneclient: module not found: " .. root.Name .. "." .. path, 2)
+    end
+    return require(node)
+end
+
+local Config     = resolveModule(Shared, "Settings.Config")
+local Combat     = resolveModule(Shared, "Systems.Combat")
+local Items      = resolveModule(Shared, "Data.Items.Items")
+local Net        = resolveModule(Client, "Core.Net")
+local Input      = resolveModule(Client, "Core.Input")
+local Controller = resolveModule(Client, "Player.Controller")
+local Hands      = resolveModule(Client, "Player.Hands")
+local World      = resolveModule(Client, "WorldView.World")
+local RunService = game:GetService("RunService")
+
+-- AUTO MACE
+local Cfg = {
+    AutoMace            = false,
+    MaceSilentAim       = true,
+    Mace1TickSwap       = true,
+    MaceDualSmart       = true,
+    MaceAutoReturnSword = true,
+    MaceElytraDive      = true,
+    ShieldBreaker       = false,
+    AutoTotem           = false,
+    AutoCobweb          = false,
+    AntiKB              = false,
+    XbowAntiKB          = true,
+    XbowShotAim         = true,
+    SmartGapple         = false,
+    AutoPearl           = false,
+    KillAura            = false,
+    AuraCritOnly        = false,
+    AuraAutoCrit        = false,
+    MaceFallSpoof       = false,
+    MaceSpoofHeight     = 12,
+    MaceMinFall         = Combat.SMASH_MIN_FALL or 1.5,
+}
+
+local savedYaw, savedPitch   = nil, nil
+local pendingRestoreSlot     = nil
+local pendingRestoreTick     = 0
+local lastMaceSmashTick      = -100
+local lastArmorSwapTick      = 0
+local elytraTargetId         = nil
+local elytraGlow             = nil
+local elyGui                 = nil
+local xbowGui                = nil
+local elyLocked              = false
+local MINI                   = {locked = false}
+local xbowLocked             = false
+local stopElytraChain
+local elyBtn                 = nil
+local u116_queue             = nil
+local u224_targets           = nil
+
+local function upv(fn, i)
+    local ok, a, b = pcall(debug.getupvalue, fn, i)
+    if not ok then return nil end
+    if b ~= nil then return b end
+    return a
+end
+
+local function looksLikeTargetQueue(t)
+    return type(t) == "table" and rawget(t, "inv") == nil
+        and rawget(t, "attacks") == nil and rawget(t, "select") == nil
+end
+
+local function fnName(f)
+    local ok, name = pcall(debug.info, f, "n")
+    if ok then return name end
+    return nil
+end
+
+local function bindHandsQueues()
+    for _, btFn in ipairs(Controller.beforeTick) do
+        if type(btFn) == "function" then
+            local okSrc, src = pcall(debug.info, btFn, "s")
+            if okSrc and type(src) == "string" and src:find("Hands", 1, true) then
+                local q = upv(btFn, 1)
+                if type(q) == "table" and q.attacks ~= nil and q.swaps ~= nil then
+                    u116_queue = q
+                    local pool = {}
+                    for idx = 1, 12 do
+                        local f = upv(btFn, idx)
+                        if type(f) == "function" then table.insert(pool, f) end
+                    end
+                    for _, f in ipairs(pool) do
+                        if fnName(f) == "attack" then
+                            local t = upv(f, 1)
+                            if looksLikeTargetQueue(t) then
+                                u224_targets = t
+                                break
+                            end
+                        end
+                    end
+                    if not u224_targets then
+                        for _, f in ipairs(pool) do
+                            local t = upv(f, 1)
+                            if looksLikeTargetQueue(t) then
+                                u224_targets = t
+                                break
+                            end
+                        end
+                    end
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+bindHandsQueues()
+if not u116_queue then
+    warn("[maneclient] Hands queue not bound: auto mace and hotbar armor swap are off")
+elseif not u224_targets then
+    warn("[maneclient] attack target queue not bound: smash uses the game's own aim pick")
+end
+
+local function isAlive()
+    if workspace:GetAttribute("JugHold") == true then return false end
+    local char = LP.Character
+    return Controller.state ~= nil and char ~= nil and char:GetAttribute("Alive") == true
+end
+
+local function findAnySlot(predicate)
+    for i = 1, 9 do
+        local item = Hands.inv.hotbar[i]
+        if item and predicate(item) then return i, item, "hotbar" end
+    end
+    for k, item in pairs(Hands.inv.inventory) do
+        if type(k) == "number" and item and predicate(item) then
+            return k + 10, item, "inventory"
+        end
+    end
+    return nil, nil, nil
+end
+
+local function findHotbarSlot(predicate)
+    for i = 1, 9 do
+        local item = Hands.inv.hotbar[i]
+        if item and predicate(item) then return i, item end
+    end
+    return nil, nil
+end
+
+local function getBestSwordSlot()
+    return (findHotbarSlot(function(it)
+        local def = Items.def(it)
+        return def and def.kind == "sword"
+    end))
+end
+
+local function getBestMaceSlot(fallDist)
+    local densitySlot, breachSlot, anyMaceSlot = nil, nil, nil
+    for i = 1, 9 do
+        local item = Hands.inv.hotbar[i]
+        if item and item.id == "mace" then
+            anyMaceSlot = anyMaceSlot or i
+            if item.ench then
+                if (item.ench.density or 0) > 0 or (item.ench.wind_burst or 0) > 0 then densitySlot = densitySlot or i end
+                if (item.ench.breach or 0) > 0 then breachSlot = breachSlot or i end
+            end
+        end
+    end
+    if not Cfg.MaceDualSmart then return densitySlot or breachSlot or anyMaceSlot end
+    if fallDist > 5.5 and densitySlot then return densitySlot end
+    if breachSlot and fallDist <= 5.5 then return breachSlot end
+    return densitySlot or breachSlot or anyMaceSlot
+end
+
+local function swapChestArmor(wantElytra, hotbarOnly)
+    if not isAlive() or Controller.tickCount - lastArmorSwapTick < 5 then return false end
+    local currentChest = Hands.inv.armor and Hands.inv.armor.chest
+    local currentlyElytra = currentChest and currentChest.id == "elytra"
+    if wantElytra ~= nil and currentlyElytra == wantElytra then return false end
+    local targetSlot, _, where = findAnySlot(function(it)
+        if wantElytra == true then return it.id == "elytra"
+        elseif wantElytra == false then
+            local def = Items.def(it)
+            return def and def.kind == "armor" and def.slot == "chest"
+        else
+            local def = Items.def(it)
+            return it.id == "elytra" or (def and def.kind == "armor" and def.slot == "chest")
+        end
+    end)
+    if not targetSlot then return false end
+    if hotbarOnly and where ~= "hotbar" then return false end
+    lastArmorSwapTick = Controller.tickCount
+    if where == "hotbar" and u116_queue then
+        local prev = Hands.inv.selected
+        if prev ~= targetSlot then
+            u116_queue.select = targetSlot
+            pendingRestoreSlot = prev
+            pendingRestoreTick = Controller.tickCount + 1
+        end
+        u116_queue.uses = (u116_queue.uses or 0) + 1
+        return true
+    else
+        Net.send({a = "inv", op = "open"})
+        Net.send({a = "inv", op = "click", slot = targetSlot, shift = false, right = false})
+        Net.send({a = "inv", op = "click", slot = 102, shift = false, right = false})
+        Net.send({a = "inv", op = "click", slot = targetSlot, shift = false, right = false})
+        Net.send({a = "inv", op = "close"})
+        return true
+    end
+end
+
+local function getBestAimPointAndAngles(eyePos, target)
+    local width  = target.width  or Config.WIDTH
+    local height = target.height or Config.HEIGHT
+    local halfW  = (width * 0.5) * 0.80
+    local minB = Vector3.new(target.feet.X - halfW, target.feet.Y + 0.08, target.feet.Z - halfW)
+    local maxB = Vector3.new(target.feet.X + halfW, target.feet.Y + height - 0.08, target.feet.Z + halfW)
+    local closestPt = Vector3.new(
+        math.clamp(eyePos.X, minB.X, maxB.X),
+        math.clamp(eyePos.Y, minB.Y, maxB.Y),
+        math.clamp(eyePos.Z, minB.Z, maxB.Z)
+    )
+    local centerPt = target.feet + Vector3.new(0, height * 0.5, 0)
+    local aimPt = closestPt:Lerp(centerPt, 0.25)
+    local delta = aimPt - eyePos
+    if delta.Magnitude < 1e-5 then return Controller.look(), Controller.yaw, Controller.pitch end
+    local unit = delta.Unit
+    return unit, math.atan2(-unit.X, -unit.Z), math.asin(math.clamp(unit.Y, -0.999, 0.999))
+end
+
+local function getClosestTarget(maxReach, fovDeg)
+    local eye = Controller.eye()
+    if not eye then return nil end
+    local myLook = Controller.look()
+    local cosHalf = math.cos(math.rad((fovDeg or 360) * 0.5))
+    local bestT, bestD = nil, maxReach
+    for _, t in ipairs(World.targets()) do
+        local aimDir = getBestAimPointAndAngles(eye, t)
+        if (fovDeg or 360) >= 359 or myLook:Dot(aimDir) >= cosHalf then
+            local hitDist = World.rayBox(eye, aimDir, t.feet, t.height, 0, t.width)
+            if hitDist and hitDist <= bestD then
+                local wall = World.blockRay(eye, aimDir, hitDist, {"Solid"})
+                if not wall or wall.dist >= hitDist then bestT, bestD = t, hitDist end
+            end
+        end
+    end
+    return bestT
+end
+
+local function queueMaceSmash(target)
+    local state = Controller.state
+    local eye = Controller.eye()
+    if not state or not eye or not target or not u116_queue then return false end
+    if Controller.tickCount - lastMaceSmashTick < 6 then return false end
+    local aimLook, aimYaw, aimPitch
+    if Cfg.MaceSilentAim then
+        aimLook, aimYaw, aimPitch = getBestAimPointAndAngles(eye, target)
+    else
+        aimLook, aimYaw, aimPitch = Controller.look(), Controller.yaw, Controller.pitch
+    end
+    local effFall = Cfg.MaceFallSpoof and math.max(state.fallDistance, Cfg.MaceSpoofHeight) or state.fallDistance
+    local maceSlot = getBestMaceSlot(effFall)
+    if not maceSlot then return false end
+    local origSlot = Hands.inv.selected
+    if Hands.using and Hands.using.kind == "shield" then pcall(Hands.stopUsing, false) end
+    if maceSlot ~= origSlot then
+        u116_queue.select = maceSlot
+        if Cfg.MaceAutoReturnSword then
+            pendingRestoreSlot = getBestSwordSlot() or origSlot
+            pendingRestoreTick = Controller.tickCount + 1
+        end
+        if not Cfg.Mace1TickSwap then return true end
+    end
+    if Cfg.MaceFallSpoof then
+        state.fallDistance = math.max(state.fallDistance, Cfg.MaceSpoofHeight)
+        state.onGround = false
+        state.gliding = false
+    end
+    if Cfg.MaceSilentAim then
+        if savedYaw == nil then savedYaw = Controller.yaw; savedPitch = Controller.pitch end
+        Controller.yaw = aimYaw
+        Controller.pitch = aimPitch
+    end
+    u116_queue.attacks = 1
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = Controller.look(), target = target})
+    end
+    lastMaceSmashTick = Controller.tickCount
+    return true
+end
+
+local function onPreTick(state)
+    if not state or not isAlive() then return end
+
+    if pendingRestoreSlot and Controller.tickCount >= pendingRestoreTick and u116_queue then
+        if not u116_queue.select and Hands.inv.selected ~= pendingRestoreSlot then
+            u116_queue.select = pendingRestoreSlot
+        end
+        pendingRestoreSlot = nil
+    end
+
+    if not Cfg.AutoMace and not elytraTargetId then return end
+    local reach = Config.REACH
+    local hasMace = getBestMaceSlot(state.fallDistance) ~= nil
+    if not hasMace then return end
+
+    if Cfg.MaceElytraDive and state.gliding and state.fallDistance > 2.0 then
+        local diveTarget = getClosestTarget(reach + 2.5, 360)
+        if diveTarget then
+            if swapChestArmor(false, true) then return end
+        end
+    end
+
+    local falling = (state.fallDistance > Cfg.MaceMinFall) or Cfg.MaceFallSpoof
+    if falling and not state.gliding then
+        local maceTarget = getClosestTarget(reach, 360)
+        if maceTarget and queueMaceSmash(maceTarget) then return end
+    end
+end
+
+local function onPostTick()
+    if savedYaw ~= nil and savedPitch ~= nil then
+        Controller.yaw = savedYaw
+        Controller.pitch = savedPitch
+        savedYaw, savedPitch = nil, nil
+    end
+end
+
+table.insert(Controller.beforeTick, 1, onPreTick)
+table.insert(Controller.onTick, onPostTick)
+
+K.SHIELD_RELOCK_TICKS = 40
+K.lastShieldHitTick = -100
+K.shieldLock = {}
+
+local function getShieldBreakSlot()
+    return (findHotbarSlot(function(it)
+        local def = Items.def(it)
+        return def and def.disablesShield == true
+    end))
+end
+
+local function onShieldTick(state)
+    if not Cfg.ShieldBreaker or not state or not isAlive() or not u116_queue then return end
+    if Controller.tickCount - K.lastShieldHitTick < 8 then return end
+    if lastMaceSmashTick == Controller.tickCount or u116_queue.attacks > 0 or u116_queue.select then return end
+    local target = getClosestTarget(Config.REACH, 360)
+    if not target or not target.model then return end
+    if target.model:GetAttribute("Using") ~= "shield" then return end
+    if (K.shieldLock[target.id] or 0) > Controller.tickCount then return end
+    local axeSlot = getShieldBreakSlot()
+    local eye = Controller.eye()
+    if not axeSlot or not eye then return end
+    local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, target)
+    local origSlot = Hands.inv.selected
+    if Hands.using and Hands.using.kind == "shield" then pcall(Hands.stopUsing, false) end
+    -- after the axe: mace only while AutoMace or the Ely chain is running, otherwise the sword as before
+    local maceMode = Cfg.AutoMace or elytraTargetId ~= nil
+    local followSlot = getBestSwordSlot() or origSlot
+    if maceMode then followSlot = getBestMaceSlot(state.fallDistance) or followSlot end
+    if axeSlot ~= origSlot then
+        u116_queue.select = axeSlot
+        pendingRestoreSlot = followSlot
+        pendingRestoreTick = Controller.tickCount + 1
+    elseif maceMode and followSlot ~= axeSlot then
+        pendingRestoreSlot = followSlot
+        pendingRestoreTick = Controller.tickCount + 1
+    end
+    if savedYaw == nil then
+        savedYaw = Controller.yaw
+        savedPitch = Controller.pitch
+    end
+    Controller.yaw = aimYaw
+    Controller.pitch = aimPitch
+    u116_queue.attacks = 1
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = Controller.look(), target = target})
+    end
+    K.lastShieldHitTick = Controller.tickCount
+    K.shieldLock[target.id] = Controller.tickCount + K.SHIELD_RELOCK_TICKS
+end
+
+
+local EL = {
+    height = 9,
+    maxRockets = 1,
+    swapRange = 16,
+    climbPitch = math.rad(60),
+    pickRange = 200,
+    pickCone = 20,
+    aimRocketsMax = 2,
+    turnScreen = true,
+    lastJump = -100,
+    lastFirework = -100,
+    swapTick = nil,
+    rockets = 0,
+    mark = -1,
+    feet = nil,
+    trackTick = nil,
+    vel = Vector3.new(0, 0, 0),
+    phase = "launch",
+    flipTick = nil,
+    aimRockets = 0,
+}
+
+local function silentLook(yaw, pitch)
+    if savedYaw == nil then
+        savedYaw = Controller.yaw
+        savedPitch = Controller.pitch
+    end
+    Controller.yaw = yaw
+    Controller.pitch = pitch
+end
+
+local function findTargetById(id)
+    for _, t in ipairs(World.targets()) do
+        if t.id == id then return t end
+    end
+    return nil
+end
+
+local function pulseJump()
+    Input.setVirtual("jump", true)
+    task.delay(0.06, function() Input.setVirtual("jump", false) end)
+end
+
+local function getFireworkSlot()
+    return (findHotbarSlot(function(it)
+        local def = Items.def(it)
+        return def and def.kind == "firework"
+    end))
+end
+
+local function chainLook(yaw, pitch)
+    if EL.turnScreen then
+        Controller.yaw = yaw
+        Controller.pitch = pitch
+    else
+        silentLook(yaw, pitch)
+    end
+end
+
+local function chainFire(tick)
+    local fwSlot = getFireworkSlot()
+    if not fwSlot then return false end
+    local prev = Hands.inv.selected
+    if prev ~= fwSlot then
+        u116_queue.select = fwSlot
+        pendingRestoreSlot = prev
+        pendingRestoreTick = tick + 1
+    end
+    u116_queue.uses = (u116_queue.uses or 0) + 1
+    EL.lastFirework = tick
+    return true
+end
+
+local function resetChainCycle()
+    EL.rockets = 0
+    EL.aimRockets = 0
+    EL.phase = "launch"
+    EL.flipTick = nil
+    EL.swapTick = nil
+end
+
+local function onElytraChainTick(state)
+    if not elytraTargetId or not state or not isAlive() or not u116_queue then return end
+    local target = findTargetById(elytraTargetId)
+    if not target then
+        stopElytraChain()
+        return
+    end
+    local tick = Controller.tickCount
+    if EL.feet and EL.trackTick and tick > EL.trackTick then
+        EL.vel = EL.vel:Lerp((target.feet - EL.feet) / (tick - EL.trackTick), 0.5)
+    end
+    EL.feet, EL.trackTick = target.feet, tick
+    if getBestMaceSlot(state.fallDistance) == nil then return end
+    if EL.mark ~= lastMaceSmashTick then
+        EL.mark = lastMaceSmashTick
+        resetChainCycle()
+    end
+    if state.onGround and EL.phase ~= "launch" then resetChainCycle() end
+    local sinceSmash = tick - lastMaceSmashTick
+    if sinceSmash < 4 then return end
+
+    local dx, dz = target.feet.X - state.pos.X, target.feet.Z - state.pos.Z
+    local hdist = math.sqrt(dx * dx + dz * dz)
+    local height = state.pos.Y - target.feet.Y
+    local dist3 = math.sqrt(hdist * hdist + height * height)
+    local predicted = target.feet + Vector3.new(EL.vel.X, 0, EL.vel.Z) * math.clamp(dist3 / 2, 0, 15)
+    local headYaw = math.atan2(-(predicted.X - state.pos.X), -(predicted.Z - state.pos.Z))
+    local aimYaw, aimPitch = headYaw, 0
+    local eye = Controller.eye()
+    if eye then
+        local _, ay, ap = getBestAimPointAndAngles(eye, {feet = predicted, width = target.width, height = target.height})
+        aimYaw, aimPitch = ay, ap
+    end
+    local chest = Hands.inv.armor and Hands.inv.armor.chest
+    local wearingElytra = chest ~= nil and chest.id == "elytra"
+    local rocketActive = (state.rocketTicks or 0) > 0
+
+    if EL.phase == "launch" then
+        if not wearingElytra then
+            if not state.gliding then swapChestArmor(true, false) end
+            return
+        end
+        chainLook(headYaw, math.rad(70))
+        if state.gliding then
+            EL.phase = "climb"
+            return
+        end
+        if tick - EL.lastJump >= 6 then
+            pulseJump()
+            EL.lastJump = tick
+        end
+        return
+    end
+
+    if EL.phase == "climb" then
+        if not state.gliding then
+            EL.phase = "launch"
+            return
+        end
+        chainLook(headYaw, EL.climbPitch)
+        local spent = EL.rockets >= EL.maxRockets
+        if not rocketActive and not spent and state.vel.Y < 0.5 and tick - EL.lastFirework >= 8 then
+            if chainFire(tick) then EL.rockets = EL.rockets + 1 end
+        end
+        if height >= EL.height or (spent and not rocketActive and state.vel.Y <= 0) then
+            EL.phase = "flip"
+            EL.flipTick = nil
+        end
+        return
+    end
+
+    if EL.phase == "flip" then
+        if not EL.flipTick then
+            if swapChestArmor(false, false) then EL.flipTick = tick end
+            return
+        end
+        if tick - EL.flipTick >= 5 and swapChestArmor(true, false) then
+            EL.phase = "aim"
+        end
+        return
+    end
+
+    if EL.phase == "aim" then
+        chainLook(aimYaw, aimPitch)
+        if not wearingElytra then
+            swapChestArmor(true, false)
+            return
+        end
+        if not state.gliding then
+            if tick - EL.lastJump >= 4 then
+                pulseJump()
+                EL.lastJump = tick
+            end
+            return
+        end
+        if not rocketActive and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
+            if chainFire(tick) then EL.aimRockets = EL.aimRockets + 1 end
+        end
+        if dist3 <= EL.swapRange then EL.phase = "strike" end
+        return
+    end
+
+    chainLook(aimYaw, aimPitch)
+    if dist3 > EL.swapRange + 12 then
+        EL.phase = "aim"
+        return
+    end
+    if state.gliding and wearingElytra and not rocketActive and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
+        if chainFire(tick) then EL.aimRockets = EL.aimRockets + 1 end
+    end
+    if wearingElytra and swapChestArmor(false, false) then EL.swapTick = tick end
+    if state.gliding and EL.swapTick and tick - EL.swapTick >= 6 then
+        state.gliding = false
+        EL.swapTick = nil
+    end
+end
+
+table.insert(Controller.beforeTick, 2, onShieldTick)
+table.insert(Controller.beforeTick, 3, onElytraChainTick)
+
+-- LUNGE
+local function findSlot(itemId)
+    local inv = Hands.inv
+    if not inv or not inv.hotbar then return nil end
+    for i = 1, 9 do
+        local item = inv.hotbar[i]
+        if item and (item.id or item.item or item.name) == itemId then return i end
+    end
+    return nil
+end
+
+-- "Wind Charge", "wind-charge" and "wind_charge" all become wind_charge
+function K.normalizeItemId(text)
+    local id = tostring(text or ""):lower()
+    id = id:gsub("^%s+", ""):gsub("%s+$", ""):gsub("[%s%-]+", "_")
+    return id
+end
+
+local function doLunge()
+    if K.lunge_debounce or not isAlive() then return end
+    K.lunge_debounce = true
+    local windSlot = findSlot(K.windcharge_id)
+    local spearSlot = findSlot(K.spear_id)
+    if windSlot and spearSlot then
+        pcall(function()
+            Hands.select(spearSlot)
+            Input.setVirtual("attack", true)
+            Input.setVirtual("attack", false)
+            task.wait(K.lunge_speed)
+            Hands.select(windSlot)
+        end)
+    elseif K.notifyFn then
+        K.notifyFn("Lunge", "Hotbar needs " .. K.windcharge_id .. " and " .. K.spear_id)
+    end
+    K.lunge_debounce = false
+end
+
+local ROLE = {
+    roles = {
+        ilovemydadaphone = {key = "moderator", text = "Moderator"},
+        alexthelion608 = {key = "headmod", text = "Head Moderator"},
+        rip_light110311 = {key = "admin", text = "Administrator"},
+        manepouh = {key = "owner", text = "Owner"},
+        manepough = {key = "owner", text = "Owner"},
+        vurii = {key = "friend", text = "[nether kingdom [Friend]]", textColor = Color3.fromRGB(0, 0, 0)},
+    },
+    colors = {
+        moderator = Color3.fromRGB(255, 150, 30),
+        headmod = Color3.fromRGB(230, 40, 40),
+        admin = Color3.fromRGB(50, 110, 255),
+        owner = Color3.fromRGB(255, 204, 51),
+        friend = Color3.fromRGB(220, 30, 30),
+    },
+    url = "",
+    alive = true,
+    tags = {},
+}
+
+function ROLE.of(player)
+    return ROLE.roles[player.Name:lower()] or ROLE.roles[player.DisplayName:lower()]
+end
+
+function ROLE.isOwner()
+    local r = ROLE.roles[LP.Name:lower()]
+    return r ~= nil and r.key == "owner"
+end
+
+function ROLE.pill(parent, role, order)
+    local tag = Instance.new("TextLabel")
+    tag.Size = UDim2.new(0, 0, 0, 20)
+    tag.AutomaticSize = Enum.AutomaticSize.X
+    tag.BackgroundColor3 = ROLE.colors[role.key]
+    tag.TextColor3 = role.textColor or Color3.fromRGB(255, 255, 255)
+    tag.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    tag.TextStrokeTransparency = role.textColor and 1 or 0.4
+    tag.Font = Enum.Font.GothamBold
+    tag.TextSize = 13
+    tag.Text = role.text
+    tag.LayoutOrder = order
+    tag.Parent = parent
+    local tagCorner = Instance.new("UICorner")
+    tagCorner.CornerRadius = UDim.new(0, 6)
+    tagCorner.Parent = tag
+    local tagPad = Instance.new("UIPadding")
+    tagPad.PaddingLeft = UDim.new(0, 8)
+    tagPad.PaddingRight = UDim.new(0, 8)
+    tagPad.Parent = tag
+    return tag
+end
+
+function ROLE.apply(tbl)
+    for key, hex in pairs(tbl) do
+        if type(hex) == "string" and ROLE.colors[key] then
+            local ok, c = pcall(Color3.fromHex, hex)
+            if ok then ROLE.colors[key] = c end
+        end
+    end
+end
+
+local ARMOR_SLOTS = {"head", "chest", "legs", "feet"}
+local EspHttp = game:GetService("HttpService")
+local okIcons, Icons = pcall(resolveModule, Client, "UI.Framework.Icons")
+if not okIcons then Icons = nil end
+
+local espGui = Instance.new("ScreenGui")
+espGui.Name = "ManeEspGui"
+espGui.ResetOnSpawn = false
+espGui.IgnoreGuiInset = true
+espGui.DisplayOrder = 5
+espGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+espGui.Parent = LP:WaitForChild("PlayerGui")
+
+local espEnabled = false
+local activeESP = {}
+local espParts = {}
+
+local function decodeStack(raw)
+    if type(raw) ~= "string" or raw == "" then return nil end
+    local ok, value = pcall(EspHttp.JSONDecode, EspHttp, raw)
+    if ok and type(value) == "table" then return value end
+    return nil
+end
+
+local function removeESP(player)
+    local holder = activeESP[player]
+    if holder then holder:Destroy() end
+    activeESP[player] = nil
+    espParts[player] = nil
+end
+
+local function espLine(parent, order, size, bold)
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, 0, 0, size + 4)
+    label.BackgroundTransparency = 1
+    label.TextColor3 = Color3.fromRGB(255, 255, 255)
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    label.TextStrokeTransparency = 0.2
+    label.TextSize = size
+    label.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+    label.RichText = true
+    label.Text = ""
+    label.LayoutOrder = order
+    label.Parent = parent
+    return label
+end
+
+local function makeSlot(parent, order, size, alwaysShow)
+    size = size or 28
+    local slot = Instance.new("Frame")
+    slot.Size = UDim2.new(0, size, 0, size + 6)
+    slot.BackgroundColor3 = Color3.fromRGB(80, 160, 255)
+    slot.BackgroundTransparency = 1
+    slot.BorderSizePixel = 0
+    slot.LayoutOrder = order
+    slot.Visible = alwaysShow == true
+    slot.Parent = parent
+    local iconBox = Instance.new("Frame")
+    iconBox.Size = UDim2.new(0, size, 0, size)
+    iconBox.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+    iconBox.BackgroundTransparency = 0.35
+    iconBox.BorderSizePixel = 0
+    iconBox.ZIndex = 3
+    iconBox.Parent = slot
+    local boxCorner = Instance.new("UICorner")
+    boxCorner.CornerRadius = UDim.new(0, 4)
+    boxCorner.Parent = iconBox
+    local barBack = Instance.new("Frame")
+    barBack.Position = UDim2.new(0, 2, 0, size + 2)
+    barBack.Size = UDim2.new(1, -4, 0, 3)
+    barBack.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    barBack.BorderSizePixel = 0
+    barBack.Visible = false
+    barBack.Parent = slot
+    local barFill = Instance.new("Frame")
+    barFill.Size = UDim2.new(1, 0, 1, 0)
+    barFill.BackgroundColor3 = Color3.fromRGB(85, 255, 85)
+    barFill.BorderSizePixel = 0
+    barFill.Parent = barBack
+    return {slot = slot, iconBox = iconBox, barBack = barBack, barFill = barFill, key = nil, alwaysShow = alwaysShow}
+end
+
+local function setSlot(slotData, stack)
+    local key = ""
+    if type(stack) == "table" and stack.id then
+        key = tostring(stack.id) .. "|" .. tostring(stack.dmg) .. "|" .. tostring(stack.count)
+    end
+    if slotData.key == key then return end
+    slotData.key = key
+    for _, child in ipairs(slotData.iconBox:GetChildren()) do
+        if not child:IsA("UICorner") then child:Destroy() end
+    end
+    if key == "" then
+        slotData.slot.Visible = slotData.alwaysShow == true
+        slotData.barBack.Visible = false
+        return
+    end
+    slotData.slot.Visible = true
+    local drawn = false
+    if Icons then
+        local view = table.clone(stack)
+        view.ench = view.ench or {}
+        view.dmg = nil
+        drawn = pcall(Icons.fill, slotData.iconBox, view, {ZIndex = 3})
+    end
+    if not drawn then
+        local fallback = Instance.new("TextLabel")
+        fallback.Size = UDim2.new(1, 0, 1, 0)
+        fallback.BackgroundTransparency = 1
+        fallback.Font = Enum.Font.GothamBold
+        fallback.TextSize = 9
+        fallback.TextColor3 = Color3.fromRGB(255, 255, 255)
+        fallback.TextStrokeTransparency = 0.3
+        fallback.ZIndex = 4
+        fallback.Text = tostring(stack.id):sub(1, 4)
+        fallback.Parent = slotData.iconBox
+    end
+    local okDur, left, max = pcall(Items.durabilityLeft, stack)
+    if okDur and left and max and max > 0 then
+        local ratio = math.clamp(left / max, 0, 1)
+        slotData.barFill.Size = UDim2.new(ratio, 0, 1, 0)
+        slotData.barFill.BackgroundColor3 = Color3.fromHSV(ratio / 3, 1, 1)
+        slotData.barBack.Visible = true
+    else
+        slotData.barBack.Visible = false
+    end
+end
+
+local function createESP(player)
+    removeESP(player)
+    if player == LP then return end
+    local char = player.Character
+    if not char then return end
+    local head = char:FindFirstChild("Head")
+    if not head then return end
+
+    local holder = Instance.new("Frame")
+    holder.Name = "EspHolder"
+    holder.AnchorPoint = Vector2.new(0.5, 1)
+    holder.Size = UDim2.new(0, 300, 0, 110)
+    holder.BackgroundTransparency = 1
+    holder.Visible = false
+    holder.Parent = espGui
+    local scale = Instance.new("UIScale")
+    scale.Parent = holder
+
+    local stack = Instance.new("Frame")
+    stack.Size = UDim2.new(1, 0, 1, 0)
+    stack.BackgroundTransparency = 1
+    stack.Parent = holder
+    local layout = Instance.new("UIListLayout")
+    layout.FillDirection = Enum.FillDirection.Vertical
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    layout.Padding = UDim.new(0, 2)
+    layout.Parent = stack
+
+    local role = ROLE.of(player)
+    local rolePill = nil
+    if role then rolePill = ROLE.pill(stack, role, 1) end
+
+    local heartsRow = Instance.new("Frame")
+    heartsRow.Size = UDim2.new(1, 0, 0, 14)
+    heartsRow.BackgroundTransparency = 1
+    heartsRow.LayoutOrder = 2
+    heartsRow.Parent = stack
+    local heartsLayout = Instance.new("UIListLayout")
+    heartsLayout.FillDirection = Enum.FillDirection.Horizontal
+    heartsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    heartsLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    heartsLayout.Parent = heartsRow
+    local hearts = {}
+    local heartRed = Color3.fromRGB(255, 59, 59)
+    local heartBlack = Color3.fromRGB(0, 0, 0)
+    for i = 1, 10 do
+        local h = Instance.new("TextLabel")
+        h.Size = UDim2.new(0, 13, 0, 14)
+        h.BackgroundTransparency = 1
+        h.Font = Enum.Font.GothamBold
+        h.TextSize = 14
+        h.Text = "\u{2665}"
+        h.TextColor3 = heartBlack
+        h.TextStrokeColor3 = Color3.fromRGB(110, 110, 110)
+        h.TextStrokeTransparency = 0.3
+        h.LayoutOrder = i
+        h.Parent = heartsRow
+        local grad = Instance.new("UIGradient")
+        grad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, heartRed),
+            ColorSequenceKeypoint.new(0.5, heartRed),
+            ColorSequenceKeypoint.new(0.501, heartBlack),
+            ColorSequenceKeypoint.new(1, heartBlack),
+        })
+        grad.Enabled = false
+        grad.Parent = h
+        hearts[i] = {label = h, grad = grad}
+    end
+
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 34)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = 3
+    row.Parent = stack
+    local rowLayout = Instance.new("UIListLayout")
+    rowLayout.FillDirection = Enum.FillDirection.Horizontal
+    rowLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    rowLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    rowLayout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+    rowLayout.Padding = UDim.new(0, 3)
+    rowLayout.Parent = row
+
+    local nameLabel = espLine(stack, 4, 14, true)
+
+    activeESP[player] = holder
+    espParts[player] = {
+        head = head,
+        scale = scale,
+        nameLabel = nameLabel,
+        role = role,
+        rolePill = rolePill,
+        heartsRow = heartsRow,
+        hearts = hearts,
+        slots = {
+            off = makeSlot(row, 1),
+            head = makeSlot(row, 2),
+            chest = makeSlot(row, 3),
+            legs = makeSlot(row, 4),
+            feet = makeSlot(row, 5),
+            held = makeSlot(row, 6),
+        },
+    }
+end
+
+local function setHearts(parts, hp)
+    if type(hp) ~= "number" then
+        parts.heartsRow.Visible = false
+        return
+    end
+    parts.heartsRow.Visible = true
+    for i = 1, 10 do
+        local h = parts.hearts[i]
+        if hp >= i * 2 then
+            h.grad.Enabled = false
+            h.label.TextColor3 = Color3.fromRGB(255, 59, 59)
+            h.label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+        elseif hp >= i * 2 - 1 then
+            h.label.TextColor3 = Color3.fromRGB(255, 255, 255)
+            h.grad.Enabled = true
+            h.label.TextStrokeColor3 = Color3.fromRGB(110, 110, 110)
+        else
+            h.grad.Enabled = false
+            h.label.TextColor3 = Color3.fromRGB(0, 0, 0)
+            h.label.TextStrokeColor3 = Color3.fromRGB(110, 110, 110)
+        end
+    end
+end
+
+local ESPK = {t = 0, map = {}}
+
+local function espKill(char, parts, hp, absorb)
+    local state = Controller.state
+    if type(hp) ~= "number" or not state then return false end
+    local now = os.clock()
+    if now - ESPK.t > 0.2 then
+        ESPK.t = now
+        ESPK.map = {}
+        for _, t in ipairs(World.targets()) do ESPK.map[t.model] = t end
+    end
+    local target = ESPK.map[char]
+    if not target then return false end
+    local mace = nil
+    for i = 1, 9 do
+        local it = Hands.inv.hotbar[i]
+        if it and it.id == "mace" then
+            mace = it
+            break
+        end
+    end
+    if not mace then return false end
+    local fall = math.max(state.fallDistance, state.pos.Y - target.feet.Y)
+    if fall <= Combat.SMASH_MIN_FALL then return false end
+    local ok, dmg = pcall(function()
+        local def = Items.def(mace)
+        local raw = (def.damage or 6) + Combat.maceBonus(fall, Items.ench(mace, "density"))
+        local armor, toughness, _, blast = Combat.armorTotals(parts.armorTable or {})
+        return Combat.afterArmor(raw, armor, toughness, blast)
+    end)
+    return ok and type(dmg) == "number" and dmg >= hp + absorb
+end
+
+local function updateESPData(player, char, parts, blocks)
+    if parts.rolePill then parts.rolePill.BackgroundColor3 = ROLE.colors[parts.role.key] end
+    local armorRaw = char:GetAttribute("Armor")
+    if armorRaw ~= parts.armorRaw then
+        parts.armorRaw = armorRaw
+        parts.armorTable = decodeStack(armorRaw) or {}
+        for _, slot in ipairs(ARMOR_SLOTS) do
+            setSlot(parts.slots[slot], parts.armorTable[slot])
+        end
+    end
+    local hp = char:GetAttribute("Health")
+    local absorb = char:GetAttribute("Absorption") or 0
+    local kill = espKill(char, parts, hp, absorb)
+    if hp ~= parts.hp or absorb ~= parts.absorb or blocks ~= parts.blocks or kill ~= parts.kill then
+        parts.hp, parts.absorb, parts.blocks, parts.kill = hp, absorb, blocks, kill
+        setHearts(parts, hp)
+        local text = char:GetAttribute("DisplayName") or player.Name
+        if type(hp) == "number" then
+            local ratio = math.clamp(hp / 20, 0, 1)
+            local color = Color3.fromRGB(255, 85, 85):Lerp(Color3.fromRGB(85, 255, 85), ratio)
+            text = text .. string.format(' <font color="#%s">\u{2665} %s</font>', color:ToHex(), tostring(math.floor(hp * 10 + 0.5) / 10))
+            if absorb > 0 then
+                text = text .. string.format(' <font color="#ffaa00">+%s</font>', tostring(math.floor(absorb * 10 + 0.5) / 10))
+            end
+        end
+        if blocks then
+            text = text .. ' <font color="#55ffff">[' .. blocks .. 'm]</font>'
+        end
+        if kill then
+            text = text .. ' <font color="#ff4040">KILL</font>'
+        end
+        parts.nameLabel.Text = text
+    end
+    local heldRaw = char:GetAttribute("Held")
+    if heldRaw ~= parts.heldRaw then
+        parts.heldRaw = heldRaw
+        setSlot(parts.slots.held, decodeStack(heldRaw))
+    end
+    local offRaw = char:GetAttribute("Offhand")
+    if offRaw ~= parts.offRaw then
+        parts.offRaw = offRaw
+        setSlot(parts.slots.off, decodeStack(offRaw))
+    end
+end
+
+track(Players.PlayerRemoving:Connect(removeESP))
+
+track(RunService.RenderStepped:Connect(function()
+    if not espEnabled then
+        for p in pairs(activeESP) do removeESP(p) end
+        return
+    end
+    local cam = workspace.CurrentCamera
+    local myChar = LP.Character
+    local myRoot = myChar and (myChar.PrimaryPart or myChar:FindFirstChild("HumanoidRootPart"))
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LP then
+            local char = player.Character
+            local head = char and char:FindFirstChild("Head")
+            local holder = activeESP[player]
+            local parts = espParts[player]
+            if head and (not holder or parts.head ~= head or not holder.Parent) then
+                createESP(player)
+                holder = activeESP[player]
+                parts = espParts[player]
+            elseif not head and holder then
+                removeESP(player)
+                holder = nil
+            end
+            if holder then
+                local root = char.PrimaryPart or char:FindFirstChild("HumanoidRootPart")
+                local on = char:GetAttribute("Alive") ~= false
+                local blocks = nil
+                local studs = nil
+                if on and myRoot and root then
+                    studs = (root.Position - myRoot.Position).Magnitude
+                    on = studs <= 500
+                    blocks = math.floor(studs / Config.BLOCK + 0.5)
+                end
+                if on then updateESPData(player, char, parts, blocks) end
+                if on and cam then
+                    local screen, visible = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 1.3, 0))
+                    on = visible and screen.Z > 0
+                    if on then
+                        holder.Position = UDim2.fromOffset(screen.X, screen.Y)
+                        parts.scale.Scale = math.clamp(70 / math.max(studs or 70, 1), 0.6, 1)
+                    end
+                end
+                holder.Visible = on
+            end
+        end
+    end
+end))
+
+-- WINDUI
+local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+
+local Window = WindUI:CreateWindow({
+    Title = "ManeClient",
+    Author = "manepough",
+    Icon = "sword",
+    Folder = "ManeClient",
+    NewElements = true,
+    Size = UDim2.fromOffset(580, 460),
+})
+
+local function notify(title, content)
+    pcall(function()
+        WindUI:Notify({Title = title, Content = content, Duration = 3, Icon = "info"})
+    end)
+end
+K.notifyFn = notify
+
+if Config.NO_MACE == true then
+    notify("ManeClient", "Maces are disabled on this place")
+end
+
+stopElytraChain = function()
+    elytraTargetId = nil
+    resetChainCycle()
+    EL.feet = nil
+    EL.trackTick = nil
+    EL.vel = Vector3.new(0, 0, 0)
+    if elytraGlow then
+        elytraGlow:Destroy()
+        elytraGlow = nil
+    end
+    if elyBtn then elyBtn.Text = "ELY MACE" end
+end
+
+local function startElytraChain()
+    if not isAlive() then return end
+    local target = getClosestTarget(EL.pickRange, EL.pickCone)
+    if not target or not target.model then
+        notify("Elytra Mace", "Look at a player first")
+        return
+    end
+    local missing = {}
+    if getBestMaceSlot(0) == nil then table.insert(missing, "mace (hotbar)") end
+    if not getFireworkSlot() then table.insert(missing, "fireworks (hotbar)") end
+    local worn = Hands.inv.armor and Hands.inv.armor.chest
+    if not (worn and worn.id == "elytra") and not findAnySlot(function(it) return it.id == "elytra" end) then
+        table.insert(missing, "elytra")
+    end
+    if #missing > 0 then
+        notify("Elytra Mace", "Missing: " .. table.concat(missing, ", "))
+        return
+    end
+    stopElytraChain()
+    elytraTargetId = target.id
+    resetChainCycle()
+    local glow = Instance.new("Highlight")
+    glow.Name = "ManeElyGlow"
+    glow.Adornee = target.model
+    glow.FillColor = Color3.fromRGB(255, 60, 60)
+    glow.FillTransparency = 0.45
+    glow.OutlineColor = Color3.fromRGB(255, 255, 255)
+    glow.OutlineTransparency = 0
+    glow.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    glow.Parent = target.model
+    elytraGlow = glow
+    if elyBtn then elyBtn.Text = "ELY: ON" end
+end
+
+local function toggleElytraChain()
+    if elytraTargetId then
+        stopElytraChain()
+    else
+        startElytraChain()
+    end
+end
+
+local MainTab = Window:Tab({
+    Title = "Main",
+    Icon = "star",
+})
+
+local CombatTab = Window:Tab({
+    Title = "Combat",
+    Icon = "swords",
+})
+
+-- tab order sets the sidebar order: Config second to last, Misc last
+local VisualTab = Window:Tab({
+    Title = "Visual",
+    Icon = "eye",
+})
+local KeybindsTab = Window:Tab({
+    Title = "Keybinds",
+    Icon = "keyboard",
+})
+local PotionTab = Window:Tab({
+    Title = "Potion",
+    Icon = "flask",
+})
+local SettingsTab = Window:Tab({
+    Title = "Settings",
+    Icon = "settings",
+})
+local ConfigTab = Window:Tab({
+    Title = "Config",
+    Icon = "save",
+})
+local MiscTab = Window:Tab({
+    Title = "Misc",
+    Icon = "info",
+})
+
+local lunge_enabled = false
+
+local function makeFloatBtn(text, callback, xOffset, lockFn)
+    local gui = Instance.new("ScreenGui")
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = LP:WaitForChild("PlayerGui")
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 72, 0, 72)
+    btn.Position = UDim2.new(1, xOffset, 0.5, 0)
+    btn.BackgroundColor3 = Color3.fromRGB(13, 13, 17)
+    btn.BackgroundTransparency = 0.1
+    btn.TextColor3 = Color3.fromRGB(210, 210, 210)
+    btn.Text = text
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 13
+    btn.BorderSizePixel = 0
+    btn.Parent = gui
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 10)
+    c.Parent = btn
+    local s = Instance.new("UIStroke")
+    s.Color = Color3.fromRGB(50, 50, 80)
+    s.Thickness = 1
+    s.Parent = btn
+    local drag, dragStart, startPos, wasDragged = false, nil, nil, false
+    btn.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            drag = true; wasDragged = false; dragStart = i.Position; startPos = btn.Position
+        end
+    end)
+    btn.InputChanged:Connect(function(i)
+        local locked = K.lunge_locked
+        if lockFn then locked = lockFn() end
+        if drag and not locked and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMove) then
+            local d = i.Position - dragStart
+            if math.abs(d.X) > 10 or math.abs(d.Y) > 10 then wasDragged = true end
+            btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+    btn.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            drag = false
+            if not wasDragged then task.spawn(callback) end
+        end
+    end)
+    return gui, btn
+end
+
+local lungeGui = makeFloatBtn("LUNGE", doLunge, -90)
+lungeGui.Enabled = false
+
+local elyBtnRef
+elyGui, elyBtnRef = makeFloatBtn("ELY MACE", toggleElytraChain, -170, function() return elyLocked end)
+elyGui.Enabled = false
+elyBtn = elyBtnRef
+elyBtn.TextSize = 11
+
+K.miniGui, K.miniBtn = makeFloatBtn("INV", function()
+    if not MINI.gui then return end
+    MINI.gui.Enabled = not MINI.gui.Enabled
+    if MINI.gui.Enabled then MINI.refresh() end
+end, -430)
+K.miniGui.Enabled = false
+
+-- LUNGE SECTION
+CombatTab:Section({ Title = "Lunge" })
+
+CombatTab:Toggle({
+    Title = "Lunge Button",
+    Desc = "Show the floating lunge button on screen.",
+    Default = false,
+    Callback = function(val)
+        lunge_enabled = val
+        lungeGui.Enabled = val
+    end,
+})
+
+CombatTab:Button({
+    Title = "Lunge Settings",
+    Desc = "Adjust lunge speed and lock floating button position.",
+    Icon = "settings",
+    Callback = function()
+        Window:Dialog({
+            Title = "Lunge Settings",
+            Content = "Current speed: " .. K.lunge_speed .. "s",
+            Buttons = {
+                { Title = "Speed -", Callback = function() K.lunge_speed = math.max(0.05, math.floor((K.lunge_speed - 0.05) * 100 + 0.5) / 100) end },
+                { Title = "Speed +", Callback = function() K.lunge_speed = math.min(1, math.floor((K.lunge_speed + 0.05) * 100 + 0.5) / 100) end },
+                { Title = "Lock/Unlock", Callback = function() K.lunge_locked = not K.lunge_locked end },
+            },
+        })
+    end,
+})
+
+local lungeEquipInput = CombatTab:Input({
+    Title = "Lunge Equip Item",
+    Desc = "Item selected after the lunge hit. Default: wind_charge.",
+    Placeholder = "wind_charge",
+    Value = K.windcharge_id,
+    Callback = function(text)
+        local id = K.normalizeItemId(text)
+        if id == "" then id = "wind_charge" end
+        K.windcharge_id = id
+    end,
+})
+
+-- AUTO MACE SECTION
+CombatTab:Section({ Title = "Auto Mace" })
+
+local autoMaceToggle = CombatTab:Toggle({
+    Title = "Auto Mace",
+    Desc = "Automatically smashes with mace when falling near a target. Uses silent aim.",
+    Default = false,
+    Callback = function(val)
+        Cfg.AutoMace = val
+    end,
+})
+
+CombatTab:Toggle({
+    Title = "Elytra Mace Button",
+    Desc = "Shows the floating ELY MACE button. Look at a player and tap it to dive-attack them.",
+    Default = false,
+    Callback = function(val)
+        if elyGui then elyGui.Enabled = val end
+        if not val then stopElytraChain() end
+    end,
+})
+
+CombatTab:Toggle({
+    Title = "Xbow Cart Button",
+    Desc = "Shows the floating XBOW CART button.",
+    Default = false,
+    Callback = function(val)
+        if xbowGui then xbowGui.Enabled = val end
+    end,
+})
+
+CombatTab:Slider({
+    Title = "Xbow Cart Step Delay",
+    Desc = "Ticks between rail, cart, fire and shot. 1 is fastest, raise it if a step misfires.",
+    Step = 1,
+    Value = {Min = 1, Max = 5, Default = 1},
+    Callback = function(val)
+        K.XBOW_STEP_TICKS = math.floor(val)
+    end,
+})
+
+CombatTab:Toggle({
+    Title = "Kill Aura",
+    Desc = "Swings at enemies in real reach with a fully charged hit, lowest health first. Your screen never turns.",
+    Default = false,
+    Callback = function(val)
+        Cfg.KillAura = val
+    end,
+})
+
+SettingsTab:Section({ Title = "Kill Aura" })
+
+SettingsTab:Toggle({
+    Title = "Crit Only",
+    Desc = "Only swings when a real crit is available: airborne, falling and not sprinting.",
+    Default = false,
+    Callback = function(val)
+        Cfg.AuraCritOnly = val
+    end,
+})
+
+SettingsTab:Toggle({
+    Title = "Auto Crit",
+    Desc = "Reports a crit on every swing, even without jumping. The server may ignore it.",
+    Default = false,
+    Callback = function(val)
+        Cfg.AuraAutoCrit = val
+    end,
+})
+
+SettingsTab:Section({ Title = "Elytra Mace" })
+
+SettingsTab:Toggle({
+    Title = "Lock Button",
+    Desc = "Pins the ELY MACE button so taps never drag it.",
+    Default = false,
+    Callback = function(val)
+        elyLocked = val
+    end,
+})
+
+SettingsTab:Section({ Title = "Xbow Cart" })
+
+SettingsTab:Toggle({
+    Title = "Lock Button",
+    Desc = "Pins the XBOW CART button so taps never drag it.",
+    Default = false,
+    Callback = function(val)
+        xbowLocked = val
+    end,
+})
+
+SettingsTab:Section({ Title = "Mini Inventory" })
+
+MainTab:Toggle({
+    Title = "Anti-Knockback",
+    Desc = "Ignores knockback on you. Always on while enabled here.",
+    Default = false,
+    Callback = function(val)
+        Cfg.AntiKB = val
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Anti-Knockback Button",
+    Desc = "Shows a floating ANTI KB button that switches Anti-Knockback on and off.",
+    Default = false,
+    Callback = function(val)
+        if K.akGui then K.akGui.Enabled = val end
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Anti-Knockback While Xbow Cart",
+    Desc = "Ignores knockback only for the length of an xbow cart run, without turning the global toggle on.",
+    Default = true,
+    Callback = function(val)
+        Cfg.XbowAntiKB = val
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Small Inventory",
+    Desc = "Small floating inventory. Tap an item, then tap a slot to move it onto your real hotbar.",
+    Default = false,
+    Callback = function(val)
+        if MINI.gui then
+            MINI.gui.Enabled = val
+            if val then MINI.refresh() end
+        end
+    end,
+})
+
+SettingsTab:Toggle({
+    Title = "Show Toggle Button",
+    Desc = "Shows a floating INV button that opens and closes the mini inventory.",
+    Default = false,
+    Callback = function(val)
+        if K.miniGui then K.miniGui.Enabled = val end
+    end,
+})
+
+SettingsTab:Toggle({
+    Title = "Lock Window",
+    Desc = "Pins the mini inventory so its title bar never drags it.",
+    Default = false,
+    Callback = function(val)
+        MINI.locked = val
+    end,
+})
+
+CombatTab:Toggle({
+    Title = "Xbow Shot Aim",
+    Desc = "Silent aim at the nearest enemy for the crossbow shot only. Placement steps keep their own aim.",
+    Default = true,
+    Callback = function(val)
+        Cfg.XbowShotAim = val
+    end,
+})
+
+CombatTab:Toggle({
+    Title = "Auto Totem",
+    Desc = "Keeps a totem of undying in your offhand and refills it after one pops.",
+    Default = false,
+    Callback = function(val)
+        Cfg.AutoTotem = val
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Auto Cobweb Button",
+    Desc = "Shows a floating WEB button. Tap it to arm: it places a cobweb under the nearest enemy within 4 blocks. Needs cobwebs in the hotbar.",
+    Default = false,
+    Callback = function(val)
+        if K.webGui then K.webGui.Enabled = val end
+        if not val then
+            Cfg.AutoCobweb = false
+            K.webRefreshBtn()
+        end
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Lock Cobweb Button",
+    Desc = "Pins the WEB button so taps never drag it.",
+    Default = false,
+    Callback = function(val)
+        K.cobwebLocked = val
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Smart Gapple",
+    Desc = "Eats a golden apple when health is low and an enemy is near. Uses the enchanted one when you are very low.",
+    Default = false,
+    Callback = function(val)
+        Cfg.SmartGapple = val
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Auto Pearl Escape",
+    Desc = "At low health with an enemy close, throws an ender pearl away from them toward open space.",
+    Default = false,
+    Callback = function(val)
+        Cfg.AutoPearl = val
+    end,
+})
+
+CombatTab:Toggle({
+    Title = "Shield Breaker",
+    Desc = "Axe hit on a target blocking with a shield, then back to your sword.",
+    Default = false,
+    Callback = function(val)
+        Cfg.ShieldBreaker = val
+    end,
+})
+
+-- VISUAL TAB
+
+VisualTab:Section({ Title = "ESP" })
+
+VisualTab:Toggle({
+    Title = "Name ESP",
+    Desc = "Shows player names above their heads.",
+    Default = false,
+    Callback = function(val)
+        espEnabled = val
+        if val then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LP then createESP(p) end
+            end
+        else
+            for p in pairs(activeESP) do removeESP(p) end
+        end
+    end,
+})
+
+-- MISC TAB
+
+MiscTab:Section({ Title = "Discord" })
+
+local unloadManeClient
+
+MiscTab:Button({
+    Title = "ManeClient Discord",
+    Desc = "discord.gg/Gknr9B5nUG, tap to copy",
+    Icon = "link",
+    Callback = function()
+        local ok = pcall(setclipboard, "https://discord.gg/Gknr9B5nUG")
+        notify("Discord", ok and "Link copied" or "Clipboard is not available on this executor")
+    end,
+})
+
+MiscTab:Button({
+    Title = "UROUS Discord",
+    Desc = "discord.gg/kddmYvzH2, tap to copy",
+    Icon = "link",
+    Callback = function()
+        local ok = pcall(setclipboard, "https://discord.gg/kddmYvzH2")
+        notify("Discord", ok and "Link copied" or "Clipboard is not available on this executor")
+    end,
+})
+
+MiscTab:Section({ Title = "Client" })
+
+MiscTab:Button({
+    Title = "Unload ManeClient",
+    Desc = "Removes the window, floating buttons, ESP and all hooks.",
+    Icon = "power",
+    Callback = function()
+        if unloadManeClient then unloadManeClient() end
+    end,
+})
+
+-- ============================================================
+-- KEYBINDS + CONFIG SYSTEM
+-- ============================================================
+
+local HS = game:GetService("HttpService")
+K.FOLDER = "ManeClient"
+K.MAX_CONFIGS = 5
+local keybindData = {}
+local configs = {}
+
+-- ensure folder exists
+pcall(function() makefolder(K.FOLDER) end)
+
+local function saveToFile(name, data)
+    pcall(function() writefile(K.FOLDER .. "/" .. name .. ".json", HS:JSONEncode(data)) end)
+end
+
+local function loadFromFile(name)
+    local ok, result = pcall(function()
+        return HS:JSONDecode(readfile(K.FOLDER .. "/" .. name .. ".json"))
+    end)
+    return ok and result or nil
+end
+
+-- load persisted configs on start
+K.savedCfgs = loadFromFile("configs")
+if K.savedCfgs then configs = K.savedCfgs end
+
+-- ============================================================
+-- INLINE DROPDOWN KIT
+-- chevron "v" triggers, option chips open in a panel under the row.
+-- inline panel (not an overlay) so the tab's ScrollingFrame never clips it.
+-- ============================================================
+
+local KIT = {
+    text     = Color3.fromRGB(235, 235, 240),
+    muted    = Color3.fromRGB(150, 150, 160),
+    fill     = Color3.fromRGB(255, 255, 255),
+    font     = Enum.Font.GothamMedium,
+    fontBold = Enum.Font.GothamBold,
+    h        = 28,
+}
+
+local function mk(class, props, children)
+    local inst = Instance.new(class)
+    local parent = nil
+    for k, v in pairs(props or {}) do
+        if k == "Parent" then parent = v else inst[k] = v end
+    end
+    for _, child in ipairs(children or {}) do child.Parent = inst end
+    inst.Parent = parent
+    return inst
+end
+
+local function kitCorner(r)
+    return mk("UICorner", {CornerRadius = UDim.new(0, r)})
+end
+
+local function kitStroke(transparency)
+    return mk("UIStroke", {
+        Color = KIT.fill,
+        Transparency = transparency,
+        Thickness = 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    })
+end
+
+local function kitPad(l, r, t, b)
+    return mk("UIPadding", {
+        PaddingLeft = UDim.new(0, l), PaddingRight = UDim.new(0, r),
+        PaddingTop = UDim.new(0, t), PaddingBottom = UDim.new(0, b),
+    })
+end
+
+local openHost = nil
+
+local function newHost(parent)
+    local host = {current = nil, triggers = {}}
+
+    host.frame = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundColor3 = KIT.fill,
+        BackgroundTransparency = 0.93,
+        BorderSizePixel = 0,
+        Parent = parent,
+    }, {
+        kitCorner(10), kitStroke(0.9), kitPad(10, 10, 8, 8),
+        mk("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8)}),
+    })
+
+    host.bar = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        LayoutOrder = 1,
+        Parent = host.frame,
+    }, {
+        mk("UIListLayout", {
+            FillDirection = Enum.FillDirection.Horizontal,
+            Wraps = true,
+            SortOrder = Enum.SortOrder.LayoutOrder,
+            VerticalAlignment = Enum.VerticalAlignment.Center,
+            Padding = UDim.new(0, 8),
+        }),
+    })
+
+    host.panel = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        Visible = false,
+        LayoutOrder = 2,
+        Parent = host.frame,
+    }, {
+        mk("UIListLayout", {
+            FillDirection = Enum.FillDirection.Horizontal,
+            Wraps = true,
+            SortOrder = Enum.SortOrder.LayoutOrder,
+            Padding = UDim.new(0, 6),
+        }),
+    })
+
+    local function refreshAll()
+        for _, tr in ipairs(host.triggers) do tr.refresh() end
+    end
+
+    function host.renderPanel()
+        for _, child in ipairs(host.panel:GetChildren()) do
+            if child:IsA("TextButton") then child:Destroy() end
+        end
+        local t = host.current
+        if not t then return end
+        for i, entry in ipairs(t.values) do
+            local on
+            if t.multi then
+                on = t.get()[entry.value] == true
+            else
+                on = (t.get() == entry.value)
+            end
+            local chip = mk("TextButton", {
+                Text = entry.text,
+                AutoButtonColor = false,
+                Font = KIT.font,
+                TextSize = 12,
+                TextColor3 = on and KIT.text or KIT.muted,
+                Size = UDim2.new(0, 0, 0, 26),
+                AutomaticSize = Enum.AutomaticSize.X,
+                BackgroundColor3 = KIT.fill,
+                BackgroundTransparency = on and 0.72 or 0.92,
+                BorderSizePixel = 0,
+                LayoutOrder = i,
+                Parent = host.panel,
+            }, {kitCorner(7), kitPad(10, 10, 0, 0)})
+            chip.Activated:Connect(function() host.pick(t, entry) end)
+        end
+    end
+
+    function host.close()
+        host.current = nil
+        host.panel.Visible = false
+        if openHost == host then openHost = nil end
+        refreshAll()
+    end
+
+    function host.toggle(t)
+        if host.current == t then
+            host.close()
+            return
+        end
+        if openHost and openHost ~= host then openHost.close() end
+        host.current = t
+        openHost = host
+        host.panel.Visible = true
+        host.renderPanel()
+        refreshAll()
+    end
+
+    function host.pick(t, entry)
+        if t.multi then
+            local map = t.get()
+            t.set(entry.value, not (map[entry.value] == true))
+            refreshAll()
+            host.renderPanel()
+        else
+            t.set(entry.value)
+            host.close()
+        end
+    end
+
+    function host.destroy()
+        if openHost == host then openHost = nil end
+        host.frame:Destroy()
+    end
+
+    -- def: label, width, order, values = {{text=, value=}}, multi, get(), set(value[, on])
+    function host.addTrigger(def)
+        local t = {values = def.values, multi = def.multi, get = def.get, set = def.set}
+
+        local holder = mk("Frame", {
+            Size = UDim2.new(0, 0, 0, KIT.h),
+            AutomaticSize = Enum.AutomaticSize.X,
+            BackgroundTransparency = 1,
+            LayoutOrder = def.order,
+            Parent = host.bar,
+        }, {
+            mk("UIListLayout", {
+                FillDirection = Enum.FillDirection.Horizontal,
+                SortOrder = Enum.SortOrder.LayoutOrder,
+                VerticalAlignment = Enum.VerticalAlignment.Center,
+                Padding = UDim.new(0, 6),
+            }),
+        })
+
+        if def.label then
+            mk("TextLabel", {
+                Text = def.label,
+                Font = KIT.font,
+                TextSize = 12,
+                TextColor3 = KIT.muted,
+                BackgroundTransparency = 1,
+                Size = UDim2.new(0, 0, 1, 0),
+                AutomaticSize = Enum.AutomaticSize.X,
+                LayoutOrder = 1,
+                Parent = holder,
+            })
+        end
+
+        local btn = mk("TextButton", {
+            Text = "",
+            AutoButtonColor = false,
+            Size = UDim2.new(0, def.width, 1, 0),
+            BackgroundColor3 = KIT.fill,
+            BackgroundTransparency = 0.9,
+            BorderSizePixel = 0,
+            LayoutOrder = 2,
+            Parent = holder,
+        }, {kitCorner(8), kitStroke(0.88)})
+
+        local valueLabel = mk("TextLabel", {
+            BackgroundTransparency = 1,
+            Size = UDim2.new(1, -30, 1, 0),
+            Position = UDim2.new(0, 10, 0, 0),
+            Font = KIT.font,
+            TextSize = 12,
+            TextColor3 = KIT.text,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            Text = "",
+            Parent = btn,
+        })
+
+        local chevron = mk("TextLabel", {
+            Text = "v",
+            Font = KIT.fontBold,
+            TextSize = 13,
+            TextColor3 = KIT.muted,
+            BackgroundTransparency = 1,
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.new(1, -14, 0.5, 0),
+            Size = UDim2.new(0, 14, 0, 14),
+            Parent = btn,
+        })
+
+        function t.text()
+            if t.multi then
+                local names, map = {}, t.get()
+                for _, e in ipairs(t.values) do
+                    if map[e.value] then table.insert(names, e.text) end
+                end
+                if #names == 0 then return "None" end
+                return table.concat(names, ", ")
+            end
+            local v = t.get()
+            for _, e in ipairs(t.values) do
+                if e.value == v then return e.text end
+            end
+            return "--"
+        end
+
+        function t.refresh()
+            local open = host.current == t
+            valueLabel.Text = t.text()
+            chevron.Rotation = open and 180 or 0
+            chevron.TextColor3 = open and KIT.text or KIT.muted
+            btn.BackgroundTransparency = open and 0.82 or 0.9
+        end
+
+        btn.Activated:Connect(function() host.toggle(t) end)
+        table.insert(host.triggers, t)
+        t.refresh()
+        return t
+    end
+
+    -- ghost button: muted until hovered/clicked
+    function host.addGhost(text, order, onClick)
+        local b = mk("TextButton", {
+            Text = text,
+            AutoButtonColor = false,
+            Font = KIT.font,
+            TextSize = 12,
+            TextColor3 = KIT.muted,
+            TextTransparency = 0.3,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            Size = UDim2.new(0, 0, 0, KIT.h),
+            AutomaticSize = Enum.AutomaticSize.X,
+            LayoutOrder = order,
+            Parent = host.bar,
+        }, {kitPad(6, 6, 0, 0)})
+        b.MouseEnter:Connect(function()
+            b.TextColor3 = KIT.text
+            b.TextTransparency = 0
+        end)
+        b.MouseLeave:Connect(function()
+            b.TextColor3 = KIT.muted
+            b.TextTransparency = 0.3
+        end)
+        b.Activated:Connect(onClick)
+        return b
+    end
+
+    return host
+end
+
+-- ============================================================
+-- KEYBIND MODEL
+-- kb = {name, actions = {{slot = 1..9|nil, action = "attack"|"use"|"glide"|"jump"|nil}, ...}, pos*}
+-- ============================================================
+
+K.MAX_STEPS = 5
+
+local SLOT_VALUES = {{text = "None"}}
+for i = 1, 9 do table.insert(SLOT_VALUES, {text = tostring(i), value = i}) end
+
+local ACTION_VALUES = {
+    {text = "None"},
+    {text = "Attack", value = "attack"},
+    {text = "Use",    value = "use"},
+    {text = "Glide",  value = "glide"},
+    {text = "Jump",   value = "jump"},
+}
+
+-- upgrades the old {slot, slot2, action = "attack+use"} format in place
+local function normalizeKb(kb)
+    if type(kb.actions) == "table" and #kb.actions > 0 then
+        for _, st in ipairs(kb.actions) do st.slot = tonumber(st.slot) end
+        return kb
+    end
+    local act = kb.action or "attack"
+    local s1, s2 = tonumber(kb.slot), tonumber(kb.slot2)
+    local steps
+    if act == "jump" or act == "glide" then
+        steps = {{action = act}}
+    elseif act == "attack" or act == "use" then
+        steps = {{slot = s1, action = act}}
+    elseif act == "slot+attack" then
+        steps = {{slot = s2, action = "attack"}}
+    elseif act == "slot+use" then
+        steps = {{slot = s2, action = "use"}}
+    else
+        local a1, a2 = act:match("^(%a+)%+(%a+)$")
+        if a1 then steps = {{slot = s1, action = a1}, {slot = s2, action = a2}} end
+    end
+    kb.actions = steps or {{slot = s1, action = "attack"}}
+    kb.action, kb.slot, kb.slot2 = nil, nil, nil
+    return kb
+end
+
+local function copyKb(kb)
+    local steps = {}
+    for _, st in ipairs(kb.actions or {}) do
+        table.insert(steps, {slot = st.slot, action = st.action})
+    end
+    return {
+        name = kb.name, actions = steps,
+        posXS = kb.posXS, posXO = kb.posXO, posYS = kb.posYS, posYO = kb.posYO,
+    }
+end
+
+-- one job step per K.KB_STEP_DELAY: Hands consumes queued actions on the next tick, so steps closer
+-- together than a tick would run their action under the wrong slot
+K.KB_STEP_DELAY = 0.1
+
+local function runKeybind(kb)
+    if kb.running then return end
+    kb.running = true
+    local prevSlot = Hands.inv.selected
+    local swapped = false
+    local steps = kb.actions or {}
+    pcall(function()
+        for i, step in ipairs(steps) do
+            local slot = tonumber(step.slot)
+            if slot then
+                Hands.select(slot)
+                swapped = true
+            end
+            local act = step.action
+            if act == "attack" then
+                Input.setVirtual("attack", true)
+                Input.setVirtual("attack", false)
+            elseif act == "use" then
+                Input.setVirtual("use", true)
+                task.wait(0.0001)
+                Input.setVirtual("use", false)
+            elseif act == "jump" then
+                Input.setVirtual("jump", true)
+                task.wait(0.1)
+                Input.setVirtual("jump", false)
+            elseif act == "glide" then
+                -- double jump to start gliding
+                Input.setVirtual("jump", true)
+                task.wait(0.08)
+                Input.setVirtual("jump", false)
+                task.wait(0.1)
+                Input.setVirtual("jump", true)
+                task.wait(0.08)
+                Input.setVirtual("jump", false)
+            end
+            if i < #steps then task.wait(K.KB_STEP_DELAY) end
+        end
+        if swapped and prevSlot and Hands.inv.selected ~= prevSlot then
+            task.wait(0.06)
+            Hands.select(prevSlot)
+        end
+    end)
+    kb.running = false
+end
+
+-- floating keybind button factory
+local keybindsLocked = false
+
+local function spawnKeybindButton(kb)
+    if kb.gui then kb.gui:Destroy() end
+    if kb.locked == nil then kb.locked = keybindsLocked end
+    local gui = Instance.new("ScreenGui")
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = LP:WaitForChild("PlayerGui")
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 72, 0, 72)
+    btn.Position = UDim2.new(kb.posXS or 1, kb.posXO or -170, kb.posYS or 0.5, kb.posYO or 0)
+    btn.BackgroundColor3 = Color3.fromRGB(13,13,17)
+    btn.BackgroundTransparency = 0.1
+    btn.TextColor3 = Color3.fromRGB(210,210,210)
+    btn.Text = kb.name or "BTN"
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.BorderSizePixel = 0
+    btn.Parent = gui
+    local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0,10) c.Parent = btn
+    local s = Instance.new("UIStroke") s.Color = Color3.fromRGB(50,50,80) s.Thickness = 1 s.Parent = btn
+
+    local drag, ds, sp, wd, fired = false, nil, nil, false, false
+    btn.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            drag = true; wd = false; ds = i.Position; sp = btn.Position
+            if kb.locked then fired = true; task.spawn(runKeybind, kb) end
+        end
+    end)
+    btn.InputChanged:Connect(function(i)
+        if drag and not kb.locked and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMove) then
+            local d = i.Position - ds
+            if math.abs(d.X) > 10 or math.abs(d.Y) > 10 then wd = true end
+            btn.Position = UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y)
+            kb.posXS = sp.X.Scale; kb.posXO = sp.X.Offset + d.X
+            kb.posYS = sp.Y.Scale; kb.posYO = sp.Y.Offset + d.Y
+        end
+    end)
+    btn.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            drag = false
+            if not wd and not fired then task.spawn(runKeybind, kb) end
+            fired = false
+        end
+    end)
+    kb.gui = gui
+end
+
+-- restore saved keybind buttons on load
+K.savedKbs = loadFromFile("keybinds")
+if K.savedKbs then
+    for _, kb in ipairs(K.savedKbs) do
+        kb.gui = nil
+        normalizeKb(kb)
+        table.insert(keybindData, kb)
+        spawnKeybindButton(kb)
+    end
+end
+
+local function persistKeybinds()
+    local clean = {}
+    for _, kb in ipairs(keybindData) do
+        table.insert(clean, copyKb(kb))
+    end
+    saveToFile("keybinds", clean)
+end
+
+-- KEYBINDS TAB
+
+KeybindsTab:Section({ Title = "New Button" })
+
+local builder = {name = "", steps = {{slot = 1, action = "attack"}}}
+local builderRoot = mk("Frame", {
+    Name = "KeybindBuilder",
+    Size = UDim2.new(1, 0, 0, 0),
+    AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundTransparency = 1,
+    Parent = KeybindsTab.UIElements.ContainerFrame,
+}, {
+    mk("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6)}),
+})
+local builderHosts = {}
+
+local function renderBuilder()
+    for _, h in ipairs(builderHosts) do h.destroy() end
+    builderHosts = {}
+
+    for i, step in ipairs(builder.steps) do
+        local host = newHost(builderRoot)
+        host.frame.LayoutOrder = i
+        table.insert(builderHosts, host)
+
+        -- name: input on the first row, plain label on the rest
+        if i == 1 then
+            local box = mk("TextBox", {
+                Text = builder.name,
+                PlaceholderText = "Button name",
+                PlaceholderColor3 = KIT.muted,
+                ClearTextOnFocus = false,
+                Font = KIT.font,
+                TextSize = 12,
+                TextColor3 = KIT.text,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                Size = UDim2.new(0, 112, 0, KIT.h),
+                BackgroundColor3 = KIT.fill,
+                BackgroundTransparency = 0.9,
+                BorderSizePixel = 0,
+                LayoutOrder = 1,
+                Parent = host.bar,
+            }, {kitCorner(8), kitStroke(0.88), kitPad(10, 10, 0, 0)})
+            box:GetPropertyChangedSignal("Text"):Connect(function() builder.name = box.Text end)
+        else
+            mk("TextLabel", {
+                Text = "Action " .. i,
+                Font = KIT.font,
+                TextSize = 12,
+                TextColor3 = KIT.muted,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                BackgroundTransparency = 1,
+                Size = UDim2.new(0, 112, 0, KIT.h),
+                LayoutOrder = 1,
+                Parent = host.bar,
+            }, {kitPad(10, 0, 0, 0)})
+        end
+
+        host.addTrigger({
+            label = "Slot:", width = 62, order = 2, values = SLOT_VALUES,
+            get = function() return step.slot end,
+            set = function(v) step.slot = v end,
+        })
+
+        host.addTrigger({
+            label = "Action:", width = 96, order = 3, values = ACTION_VALUES,
+            get = function() return step.action end,
+            set = function(v) step.action = v end,
+        })
+
+        if i == #builder.steps and #builder.steps < K.MAX_STEPS then
+            host.addGhost(i == 1 and "+ Add Second Action" or "+ Add Another Action", 4, function()
+                table.insert(builder.steps, {})
+                renderBuilder()
+            end)
+        end
+
+        if i > 1 then
+            host.addGhost("x", 5, function()
+                table.remove(builder.steps, i)
+                renderBuilder()
+            end)
+        end
+    end
+end
+
+renderBuilder()
+
+KeybindsTab:Button({
+    Title = "Add Button",
+    Desc = "Spawns a draggable floating button with the settings above.",
+    Icon = "plus",
+    Callback = function()
+        local steps = {}
+        for _, st in ipairs(builder.steps) do
+            if st.slot or st.action then
+                table.insert(steps, {slot = st.slot, action = st.action})
+            end
+        end
+        if #steps == 0 then steps[1] = {slot = 1, action = "attack"} end
+        local kb = {
+            name    = builder.name ~= "" and builder.name or "BTN",
+            actions = steps,
+            posXS = 1, posXO = -170, posYS = 0.5, posYO = 0,
+        }
+        table.insert(keybindData, kb)
+        spawnKeybindButton(kb)
+        persistKeybinds()
+    end,
+})
+
+KeybindsTab:Section({ Title = "Active Buttons" })
+
+KeybindsTab:Toggle({
+    Title = "Lock All Buttons",
+    Desc = "Prevents all floating keybind buttons from being dragged.",
+    Default = false,
+    Callback = function(val)
+        keybindsLocked = val
+        -- update all existing buttons
+        for _, kb in ipairs(keybindData) do
+            kb.locked = val
+        end
+    end,
+})
+
+KeybindsTab:Button({
+    Title = "Remove Last Button",
+    Desc = "Removes the most recently added floating button.",
+    Icon = "trash",
+    Callback = function()
+        if #keybindData == 0 then return end
+        local kb = table.remove(keybindData)
+        if kb.gui then kb.gui:Destroy() end
+        persistKeybinds()
+    end,
+})
+
+KeybindsTab:Button({
+    Title = "Remove All Buttons",
+    Desc = "Clears all floating buttons.",
+    Icon = "trash",
+    Callback = function()
+        for _, kb in ipairs(keybindData) do if kb.gui then kb.gui:Destroy() end end
+        keybindData = {}
+        persistKeybinds()
+    end,
+})
+
+local potionEnabled
+local potionHost
+K.pendingConfigName = ""
+local slotButtons = {}
+
+local function slotDesc(idx)
+    return configs[idx] and ("Load: " .. configs[idx].name) or "Empty"
+end
+
+local function refreshSlots()
+    for idx, btn in pairs(slotButtons) do
+        pcall(function() btn:SetDesc(slotDesc(idx)) end)
+    end
+end
+
+ConfigTab:Section({ Title = "Save Config" })
+
+ConfigTab:Input({
+    Title = "Config Name",
+    Desc = "Name for this config (max 5 configs)",
+    Placeholder = "e.g. PVP Setup",
+    Value = "",
+    Callback = function(v) K.pendingConfigName = v end,
+})
+
+ConfigTab:Button({
+    Title = "Save Config",
+    Desc = "Saves keybinds, Auto Mace, lunge speed and potion selection.",
+    Icon = "save",
+    Callback = function()
+        if #configs >= K.MAX_CONFIGS then
+            notify("Config", "All " .. K.MAX_CONFIGS .. " slots are full, delete one first")
+            return
+        end
+        local name = K.pendingConfigName ~= "" and K.pendingConfigName or ("Config " .. (#configs + 1))
+        local kbCopy = {}
+        for _, kb in ipairs(keybindData) do
+            table.insert(kbCopy, copyKb(kb))
+        end
+        table.insert(configs, {
+            name       = name,
+            keybinds   = kbCopy,
+            autoMace   = Cfg.AutoMace,
+            lungeSpeed = K.lunge_speed,
+            lungeEquip = K.windcharge_id,
+            potions    = {
+                swiftness       = potionEnabled.swiftness == true,
+                strength        = potionEnabled.strength == true,
+                fire_resistance = potionEnabled.fire_resistance == true,
+            },
+        })
+        saveToFile("configs", configs)
+        refreshSlots()
+        notify("Config", "Saved " .. name)
+    end,
+})
+
+ConfigTab:Section({ Title = "Load / Delete Config" })
+
+for i = 1, K.MAX_CONFIGS do
+    local idx = i
+    slotButtons[idx] = ConfigTab:Button({
+        Title = "Slot " .. i,
+        Desc = slotDesc(idx),
+        Icon = "folder",
+        Callback = function()
+            local cfg = configs[idx]
+            if not cfg then return end
+            for _, kb in ipairs(keybindData) do if kb.gui then kb.gui:Destroy() end end
+            keybindData = {}
+            for _, kb in ipairs(cfg.keybinds or {}) do
+                local newKb = copyKb(normalizeKb(kb))
+                table.insert(keybindData, newKb)
+                spawnKeybindButton(newKb)
+            end
+            Cfg.AutoMace = cfg.autoMace or false
+            pcall(function() autoMaceToggle:Set(Cfg.AutoMace) end)
+            K.lunge_speed = cfg.lungeSpeed or 0.1
+            K.windcharge_id = K.normalizeItemId(cfg.lungeEquip or "wind_charge")
+            pcall(function() lungeEquipInput:Set(K.windcharge_id) end)
+            if cfg.potions and potionEnabled then
+                for potionType in pairs(potionEnabled) do
+                    potionEnabled[potionType] = cfg.potions[potionType] == true
+                end
+                if potionHost then
+                    for _, tr in ipairs(potionHost.triggers) do tr.refresh() end
+                end
+            end
+            persistKeybinds()
+            notify("Config", "Loaded " .. cfg.name)
+        end,
+    })
+end
+
+ConfigTab:Button({
+    Title = "Delete Last Config",
+    Desc = "Removes the most recently saved config.",
+    Icon = "trash",
+    Callback = function()
+        if #configs == 0 then return end
+        local removed = table.remove(configs)
+        saveToFile("configs", configs)
+        refreshSlots()
+        notify("Config", "Deleted " .. removed.name)
+    end,
+})
+
+-- AUTO POTION TAB
+
+-- potion type IDs match inventory dump exactly
+local POTION_TYPES = {
+    strength       = "strength",
+    swiftness      = "swiftness",
+    fire_resistance = "fire_resistance",
+}
+potionEnabled = {
+    strength        = false,
+    swiftness       = false,
+    fire_resistance = false,
+}
+local lastPotionThrow = {
+    strength        = 0,
+    swiftness       = 0,
+    fire_resistance = 0,
+}
+K.POTION_COOLDOWN = 30
+local potionBusy = false
+
+local function findPotionInHotbar(potionType)
+    for i = 1, 9 do
+        local item = Hands.inv.hotbar[i]
+        if item and item.id == "splash_potion" and item.potion == potionType then
+            return i
+        end
+    end
+    return nil
+end
+
+local function findPotionInInventory(potionType)
+    for k, item in pairs(Hands.inv.inventory) do
+        if type(k) == "number" and item and item.id == "splash_potion" and item.potion == potionType then
+            return k
+        end
+    end
+    return nil
+end
+
+-- polls until cond() holds or the timeout runs out; the server confirms every inv packet with an "inv" event
+local function waitFor(cond, timeout)
+    local t0 = os.clock()
+    while os.clock() - t0 < timeout do
+        if cond() then return true end
+        task.wait(0.03)
+    end
+    return cond() and true or false
+end
+
+local function isPotion(stack, potionType)
+    return stack ~= nil and stack.id == "splash_potion" and stack.potion == potionType
+end
+
+K.POTION_STEP  = 0.06   -- one tick plus margin: Hands runs a queued use on the next tick
+K.POTION_ORDER = {"swiftness", "strength", "fire_resistance"}
+K.POTION_NAMES = {swiftness = "Speed", strength = "Strength", fire_resistance = "Fire Resistance"}
+K.potionWarn = {}
+
+local function enabledPotionTypes(dueOnly)
+    local list = {}
+    for _, potionType in ipairs(K.POTION_ORDER) do
+        if potionEnabled[potionType] and (not dueOnly or tick() - lastPotionThrow[potionType] >= K.POTION_COOLDOWN) then
+            table.insert(list, potionType)
+        end
+    end
+    return list
+end
+
+-- aim up once, then select each slot and use it one tick apart
+local function lobPotions(list)
+    local origPitch = Controller.pitch
+    Controller.pitch = math.rad(-80)
+    for _, entry in ipairs(list) do
+        local startStack = Hands.inv.hotbar[entry.slot]
+        local startCount = startStack and (startStack.count or 1) or 1
+        local function consumed()
+            local it = Hands.inv.hotbar[entry.slot]
+            return it == nil or it.id ~= "splash_potion" or it.potion ~= entry.type or (it.count or 1) < startCount
+        end
+        for attempt = 1, 2 do
+            Hands.select(entry.slot)
+            task.wait(0.05)
+            Input.setVirtual("use", true)
+            if u116_queue then
+                waitFor(function() return u116_queue.uses == 0 end, 0.4)
+            end
+            task.wait(0.03)
+            Input.setVirtual("use", false)
+            if waitFor(consumed, 0.9) then break end
+        end
+        entry.done = consumed()
+    end
+    Controller.pitch = origPitch
+end
+
+-- inventory slots: hotbar 1-9, offhand 10, main inventory 11-37 (index + 10), armor 101-104
+-- [slot map | build 2026-11-29 dump c27578 InventoryScreen.stackAt | read from dump, not confirmed live]
+local function invClick(slot)
+    Net.send({a = "inv", op = "click", slot = slot, shift = false, right = false})
+end
+
+-- hotbar slots to park potions in: empty ones first, then the selected slot and the rest;
+-- slots that already hold a wanted potion are never touched
+local function pickParkingSlots(count, reserved, prevSlot)
+    local slots = {}
+    for i = 1, 9 do
+        if not reserved[i] and Hands.inv.hotbar[i] == nil then table.insert(slots, i) end
+    end
+    local order = {prevSlot}
+    for i = 1, 9 do
+        if i ~= prevSlot then table.insert(order, i) end
+    end
+    for _, i in ipairs(order) do
+        if #slots >= count then break end
+        if not reserved[i] and Hands.inv.hotbar[i] ~= nil then table.insert(slots, i) end
+    end
+    while #slots > count do table.remove(slots) end
+    return slots
+end
+
+-- every due potion goes out first; the hotbar items the potions displaced only come back afterwards
+local function throwPotions(types)
+    if potionBusy or not isAlive() then return end
+    potionBusy = true
+
+    local prevSlot = Hands.inv.selected
+    local list = {}
+    local pending = {}
+    local reserved = {}
+    local parked = {}
+    local missing = {}
+    local order = {}
+    for i, t in ipairs(K.POTION_ORDER) do order[t] = i end
+
+    for _, potionType in ipairs(types) do
+        if tick() - lastPotionThrow[potionType] >= K.POTION_COOLDOWN then
+            local hb = findPotionInHotbar(potionType)
+            if hb then
+                table.insert(list, {slot = hb, type = potionType})
+                reserved[hb] = true
+            else
+                local idx = findPotionInInventory(potionType)
+                if idx then
+                    table.insert(pending, {potionType = potionType, invSlot = idx + 10})
+                else
+                    table.insert(missing, potionType)
+                end
+            end
+        end
+    end
+
+    local guard = 0
+    repeat
+        guard = guard + 1
+        if #pending > 0 then
+            local targets = pickParkingSlots(#pending, reserved, prevSlot)
+            if #targets > 0 then
+                Net.send({a = "inv", op = "open"})
+                task.wait(0.1)
+                local ti = 1
+                local remaining = {}
+                for _, mv in ipairs(pending) do
+                    local hbSlot = targets[ti]
+                    if not hbSlot then
+                        table.insert(remaining, mv)
+                    else
+                        local displaced = Hands.inv.hotbar[hbSlot]
+                        invClick(mv.invSlot)
+                        local placed = false
+                        if waitFor(function() return isPotion(Hands.inv.cursor, mv.potionType) end, 0.8) then
+                            invClick(hbSlot)
+                            placed = waitFor(function() return isPotion(Hands.inv.hotbar[hbSlot], mv.potionType) end, 0.8)
+                            if Hands.inv.cursor ~= nil then
+                                invClick(mv.invSlot)
+                                waitFor(function() return Hands.inv.cursor == nil end, 0.8)
+                            end
+                        end
+                        if placed then
+                            ti = ti + 1
+                            reserved[hbSlot] = true
+                            table.insert(parked, {slot = hbSlot, invSlot = mv.invSlot, displaced = displaced})
+                            table.insert(list, {slot = hbSlot, type = mv.potionType})
+                        else
+                            table.insert(missing, mv.potionType)
+                        end
+                    end
+                end
+                Net.send({a = "inv", op = "close"})
+                task.wait(0.1)
+                pending = remaining
+            else
+                for _, mv in ipairs(pending) do table.insert(missing, mv.potionType) end
+                pending = {}
+            end
+        end
+        if #list > 0 then
+            table.sort(list, function(a, b) return order[a.type] < order[b.type] end)
+            lobPotions(list)
+            for _, e in ipairs(list) do
+                if e.done then
+                    lastPotionThrow[e.type] = tick()
+                else
+                    table.insert(missing, e.type)
+                end
+                reserved[e.slot] = nil
+            end
+            list = {}
+            task.wait(0.15)
+        end
+    until #pending == 0 or guard >= 4
+
+    local restore = {}
+    for _, p in ipairs(parked) do
+        if p.displaced then table.insert(restore, p) end
+    end
+    if #restore > 0 then
+        waitFor(function()
+            for _, p in ipairs(restore) do
+                local now = Hands.inv.hotbar[p.slot]
+                if now ~= nil and now.id == "splash_potion" then return false end
+            end
+            return true
+        end, 0.6)
+        Net.send({a = "inv", op = "open"})
+        task.wait(0.1)
+        for _, p in ipairs(restore) do
+            invClick(p.invSlot)
+            if waitFor(function() return Hands.inv.cursor ~= nil end, 0.8) then
+                invClick(p.slot)
+                waitFor(function() return Hands.inv.hotbar[p.slot] ~= nil end, 0.8)
+                if Hands.inv.cursor ~= nil then invClick(p.invSlot) end
+            end
+        end
+        Net.send({a = "inv", op = "close"})
+        task.wait(0.1)
+    end
+
+    Hands.select(prevSlot)
+    for _, potionType in ipairs(missing) do
+        lastPotionThrow[potionType] = tick() - K.POTION_COOLDOWN + 10
+        if tick() - (K.potionWarn[potionType] or -100) > 30 then
+            K.potionWarn[potionType] = tick()
+            notify("Potions", (K.POTION_NAMES[potionType] or potionType) .. " was not thrown: not found or the move failed")
+        end
+    end
+    potionBusy = false
+end
+
+_G.ManeAutoPotion = false
+
+K.autoPotionClock = 0
+track(RunService.Heartbeat:Connect(function(dt)
+    if not _G.ManeAutoPotion then return end
+    K.autoPotionClock = K.autoPotionClock + dt
+    if K.autoPotionClock < 0.25 then return end
+    K.autoPotionClock = 0
+    if potionBusy or not isAlive() then return end
+    local due = enabledPotionTypes(true)
+    if #due > 0 then task.spawn(throwPotions, due) end
+end))
+
+-- floating potion button
+local potionFloatGui = Instance.new("ScreenGui")
+potionFloatGui.ResetOnSpawn = false
+potionFloatGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+potionFloatGui.Parent = LP:WaitForChild("PlayerGui")
+potionFloatGui.Enabled = false
+
+local potionFloatBtn = Instance.new("TextButton")
+potionFloatBtn.Size = UDim2.new(0, 72, 0, 72)
+potionFloatBtn.Position = UDim2.new(1, -260, 0.5, 0)
+potionFloatBtn.BackgroundColor3 = Color3.fromRGB(13,13,17)
+potionFloatBtn.BackgroundTransparency = 0.1
+potionFloatBtn.TextColor3 = Color3.fromRGB(210,210,210)
+potionFloatBtn.Text = "POTION"
+potionFloatBtn.Font = Enum.Font.GothamBold
+potionFloatBtn.TextSize = 11
+potionFloatBtn.BorderSizePixel = 0
+potionFloatBtn.Parent = potionFloatGui
+local pfc = Instance.new("UICorner") pfc.CornerRadius = UDim.new(0,10) pfc.Parent = potionFloatBtn
+local pfs = Instance.new("UIStroke") pfs.Color = Color3.fromRGB(50,50,80) pfs.Thickness = 1 pfs.Parent = potionFloatBtn
+
+local potionBtnLocked = false
+local pfDrag, pfDs, pfSp, pfWd = false, nil, nil, false
+potionFloatBtn.InputBegan:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+        pfDrag = true; pfWd = false; pfDs = i.Position; pfSp = potionFloatBtn.Position
+    end
+end)
+potionFloatBtn.InputChanged:Connect(function(i)
+    if pfDrag and not potionBtnLocked and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMove) then
+        local d = i.Position - pfDs
+        if math.abs(d.X) > 10 or math.abs(d.Y) > 10 then pfWd = true end
+        potionFloatBtn.Position = UDim2.new(pfSp.X.Scale, pfSp.X.Offset + d.X, pfSp.Y.Scale, pfSp.Y.Offset + d.Y)
+    end
+end)
+potionFloatBtn.InputEnded:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+        pfDrag = false
+        if not pfWd then
+            task.spawn(function()
+                local list = enabledPotionTypes(false)
+                for _, potionType in ipairs(list) do lastPotionThrow[potionType] = 0 end
+                throwPotions(list)
+            end)
+        end
+    end
+end)
+
+PotionTab:Section({ Title = "Auto Splash Potion" })
+
+PotionTab:Toggle({
+    Title = "Show Potion Button",
+    Desc = "Shows a floating button that throws all selected potions at once.",
+    Default = false,
+    Callback = function(val)
+        potionFloatGui.Enabled = val
+    end,
+})
+
+PotionTab:Toggle({
+    Title = "Lock Potion Button",
+    Desc = "Prevents the floating potion button from being dragged.",
+    Default = false,
+    Callback = function(val)
+        potionBtnLocked = val
+    end,
+})
+
+PotionTab:Section({ Title = "Select Potions" })
+
+potionHost = newHost(PotionTab.UIElements.ContainerFrame)
+potionHost.addTrigger({
+    label = "Potions:", width = 200, order = 1, multi = true,
+    values = {
+        {text = "Speed",           value = "swiftness"},
+        {text = "Strength",        value = "strength"},
+        {text = "Fire Resistance", value = "fire_resistance"},
+    },
+    get = function() return potionEnabled end,
+    set = function(v, on) potionEnabled[v] = on end,
+})
+
+PotionTab:Section({ Title = "Auto Throw" })
+
+PotionTab:Toggle({
+    Title = "Auto Throw",
+    Desc = "Automatically throws enabled potions every 30s.",
+    Default = false,
+    Callback = function(val)
+        -- reset timers so it throws immediately on enable
+        if val then
+            for k in pairs(lastPotionThrow) do lastPotionThrow[k] = 0 end
+        end
+        -- store in a flag
+        _G.ManeAutoPotion = val
+    end,
+})
+
+PotionTab:Button({
+    Title = "Throw Now",
+    Desc = "Immediately throws all selected potions.",
+    Icon = "flask",
+    Callback = function()
+        task.spawn(function()
+            local list = enabledPotionTypes(false)
+            for _, potionType in ipairs(list) do lastPotionThrow[potionType] = 0 end
+            throwPotions(list)
+        end)
+    end,
+})
+
+K.XBOW_REACH = 4.5
+K.XBOW_STEP_TICKS = 1
+K.XBOW_SHOT_RANGE = 60 -- blocks, arrow drop and target motion are not modelled
+local xbowJob = nil
+
+local function hotbarKindSlot(kind)
+    return (findHotbarSlot(function(it)
+        local def = Items.def(it)
+        return def and def.kind == kind
+    end))
+end
+
+local lastCartSlot = nil
+local restocking = false
+
+local function isCartStack(stack)
+    if not stack then return false end
+    local def = Items.def(stack)
+    return def ~= nil and def.kind == "tntcart"
+end
+
+local function ensureCartStock(force)
+    if restocking or xbowJob or potionBusy or not isAlive() then return end
+    if not force and not lastCartSlot then return end
+    if hotbarKindSlot("tntcart") then return end
+    local invIndex = nil
+    for k, item in pairs(Hands.inv.inventory) do
+        if type(k) == "number" and isCartStack(item) then
+            invIndex = k
+            break
+        end
+    end
+    if not invIndex then return end
+    local targetSlot = lastCartSlot
+    if not (targetSlot and Hands.inv.hotbar[targetSlot] == nil) then
+        targetSlot = nil
+        for i = 1, 9 do
+            if Hands.inv.hotbar[i] == nil then
+                targetSlot = i
+                break
+            end
+        end
+    end
+    if not targetSlot then return end
+    restocking = true
+    local invSlot = invIndex + 10
+    pcall(function()
+        Net.send({a = "inv", op = "open"})
+        task.wait(0.1)
+        invClick(invSlot)
+        if waitFor(function() return isCartStack(Hands.inv.cursor) end, 0.8) then
+            invClick(targetSlot)
+            waitFor(function() return isCartStack(Hands.inv.hotbar[targetSlot]) end, 0.8)
+            if Hands.inv.cursor ~= nil then
+                invClick(invSlot)
+                waitFor(function() return Hands.inv.cursor == nil end, 0.8)
+            end
+        end
+        Net.send({a = "inv", op = "close"})
+        task.wait(0.1)
+    end)
+    restocking = false
+end
+
+K.restockClock = 0
+track(RunService.Heartbeat:Connect(function(dt)
+    K.restockClock = K.restockClock + dt
+    if K.restockClock < 1 then return end
+    K.restockClock = 0
+    if lastCartSlot and not restocking then task.spawn(ensureCartStock, false) end
+end))
+
+local function xbowAimPoint(base, eye, filter)
+    local delta = base - eye
+    if delta.Magnitude < 1e-4 then return base end
+    local hit = World.blockRay(eye, delta.Unit, 8, filter)
+    return hit and hit.pos or base
+end
+
+local function finishXbow(job)
+    Input.setVirtual("use", false)
+    if Hands.using and Hands.using.kind == "crossbow" then pcall(Hands.stopUsing, false) end
+    if u116_queue and Hands.inv.selected ~= job.prevSlot then u116_queue.select = job.prevSlot end
+    xbowJob = nil
+    task.delay(0.5, ensureCartStock)
+end
+
+local function onXbowTick(state)
+    local job = xbowJob
+    if not job then return end
+    if not state or not isAlive() or not u116_queue then
+        finishXbow(job)
+        return
+    end
+    local tick = Controller.tickCount
+    local step = job.steps[job.idx]
+    local eye = Controller.eye()
+    if eye then
+        local filter = {"Solid", "Rails"}
+        local base = job.floor
+        if step and step.kind == "use" and step.rail then
+            filter = {"Solid"}
+        elseif step and step.kind == "use" and step.fire then
+            filter = {"Solid"}
+            base = job.fireFloor
+        end
+        local isShot = step and step.kind == "use" and not step.rail and not step.cart and not step.fire
+        local shotTarget = isShot and Cfg.XbowShotAim and getClosestTarget(K.XBOW_SHOT_RANGE, 360) or nil
+        if shotTarget then
+            -- the shot only: silent aim at the nearest enemy, every other step keeps its placement aim
+            local _, shotYaw, shotPitch = getBestAimPointAndAngles(eye, shotTarget)
+            silentLook(shotYaw, shotPitch)
+        else
+            local aim = xbowAimPoint(base, eye, filter)
+            local delta = aim - eye
+            if delta.Magnitude > 1e-4 then
+                local unit = delta.Unit
+                silentLook(math.atan2(-unit.X, -unit.Z), math.asin(math.clamp(unit.Y, -0.999, 0.999)))
+            end
+        end
+    end
+    if tick < job.nextTick then return end
+    if not step then
+        finishXbow(job)
+        return
+    end
+    if step.kind == "use" and step.cart then
+        local ready = false
+        if eye then
+            local delta = job.floor - eye
+            if delta.Magnitude > 1e-4 then
+                local rh = World.blockRay(eye, delta.Unit, 8, {"Solid", "Rails"})
+                ready = rh ~= nil and rh.part ~= nil and rh.part:GetAttribute("Block") == "Rail"
+            end
+        end
+        if not ready then
+            job.waited = (job.waited or 0) + 1
+            if job.waited > 30 then
+                notify("Xbow Cart", "The rail did not place")
+                finishXbow(job)
+            end
+            return
+        end
+    end
+    if step.kind == "use" then
+        if Hands.using then pcall(Hands.stopUsing, false) end
+        if Hands.inv.selected ~= step.slot then u116_queue.select = step.slot end
+        u116_queue.uses = (u116_queue.uses or 0) + 1
+        job.idx = job.idx + 1
+        job.nextTick = tick + K.XBOW_STEP_TICKS
+    else
+        local held = Hands.inv.hotbar[step.slot]
+        if held and held.loaded then
+            Input.setVirtual("use", false)
+            job.charging = nil
+            job.idx = job.idx + 1
+            job.nextTick = tick + K.XBOW_STEP_TICKS
+        elseif not job.charging then
+            if Hands.using then pcall(Hands.stopUsing, false) end
+            if Hands.inv.selected ~= step.slot then u116_queue.select = step.slot end
+            job.charging = tick
+            job.nextTick = tick + 1
+        elseif tick - job.charging > 45 then
+            Input.setVirtual("use", false)
+            job.charging = nil
+            job.idx = job.idx + 1
+            job.nextTick = tick + K.XBOW_STEP_TICKS
+        else
+            Input.setVirtual("use", true)
+        end
+    end
+end
+
+table.insert(Controller.beforeTick, 4, onXbowTick)
+
+-- Anti-Knockback | on while Cfg.AntiKB is set, or only for the length of an xbow cart job when Cfg.XbowAntiKB is set
+function K.akActive()
+    return Cfg.AntiKB or (Cfg.XbowAntiKB and xbowJob ~= nil)
+end
+
+-- the game's physics module is found at runtime by its knockback + knockbackVelocity functions, no hardcoded path
+function K.akFindModule()
+    local function isPhysics(m)
+        return type(m) == "table" and type(rawget(m, "knockback")) == "function" and type(rawget(m, "knockbackVelocity")) == "function"
+    end
+    if getloadedmodules then
+        for _, inst in ipairs(getloadedmodules()) do
+            local ok, m = pcall(require, inst)
+            if ok and isPhysics(m) then return m end
+        end
+    end
+    for _, inst in ipairs(Shared:GetDescendants()) do
+        if inst:IsA("ModuleScript") then
+            local ok, m = pcall(require, inst)
+            if ok and isPhysics(m) then return m end
+        end
+    end
+    return nil
+end
+
+do
+    local physics = K.akFindModule()
+    if physics then
+        local original = physics.knockback
+        physics.knockback = function(st, ...)
+            -- only the local player's own state is ignored, everyone else is knocked back normally
+            if st == Controller.state and K.akActive() then return end
+            return original(st, ...)
+        end
+        K.akRestore = function() physics.knockback = original end
+    else
+        warn("[maneclient] anti-knockback: physics module not found, feature disabled")
+    end
+end
+
+K.akGui, K.akBtn = makeFloatBtn("ANTI KB", function()
+    Cfg.AntiKB = not Cfg.AntiKB
+    notify("Anti-Knockback", Cfg.AntiKB and "On" or "Off")
+end, -510)
+K.akGui.Enabled = false
+K.akBtn.TextSize = 11
+
+-- Auto Cobweb button: tap to arm, while armed AUTO.web places a cobweb under the nearest enemy in range
+function K.webRefreshBtn()
+    if not K.webBtn then return end
+    K.webBtn.Text = Cfg.AutoCobweb and "WEB ON" or "WEB OFF"
+    K.webBtn.TextColor3 = Cfg.AutoCobweb and Color3.fromRGB(90, 220, 120) or Color3.fromRGB(210, 210, 210)
+end
+
+K.webGui, K.webBtn = makeFloatBtn("WEB OFF", function()
+    Cfg.AutoCobweb = not Cfg.AutoCobweb
+    K.webRefreshBtn()
+end, -590, function() return K.cobwebLocked end)
+K.webGui.Enabled = false
+K.webBtn.TextSize = 12
+
+local function startXbowCart()
+    if xbowJob or not isAlive() then return end
+    local state = Controller.state
+    local eye = Controller.eye()
+    if not state or not eye then return end
+    local hit = World.blockRay(eye, Controller.look(), K.XBOW_REACH, {"Solid"})
+    if not hit or hit.normal.Y < 0.5 then
+        notify("Xbow Cart", "Look at the floor within 4 blocks")
+        return
+    end
+    if not hotbarKindSlot("tntcart") then ensureCartStock(true) end
+    local railSlot = hotbarKindSlot("rail")
+    local cartSlot = hotbarKindSlot("tntcart")
+    local fireSlot = hotbarKindSlot("igniter")
+    local bowSlot = hotbarKindSlot("crossbow")
+    local missing = {}
+    if not railSlot then table.insert(missing, "rail") end
+    if not cartSlot then table.insert(missing, "TNT minecart") end
+    if not fireSlot then table.insert(missing, "flint and steel") end
+    if not bowSlot then table.insert(missing, "crossbow") end
+    if #missing > 0 then
+        notify("Xbow Cart", "Missing in hotbar: " .. table.concat(missing, ", "))
+        return
+    end
+    if Hands.hasItem and not Hands.hasItem("arrow") then
+        notify("Xbow Cart", "No arrows for the crossbow")
+        return
+    end
+    local steps = {}
+    local bow = Hands.inv.hotbar[bowSlot]
+    if not (bow and bow.loaded) then table.insert(steps, {kind = "charge", slot = bowSlot}) end
+    table.insert(steps, {kind = "use", slot = railSlot, rail = true})
+    table.insert(steps, {kind = "use", slot = cartSlot, cart = true})
+    table.insert(steps, {kind = "use", slot = fireSlot, fire = true})
+    table.insert(steps, {kind = "use", slot = bowSlot})
+    local toPlayer = Vector3.new(state.pos.X - (hit.cell.X + 0.5), 0, state.pos.Z - (hit.cell.Z + 0.5))
+    local side
+    if math.abs(toPlayer.X) >= math.abs(toPlayer.Z) then
+        side = Vector3.new(toPlayer.X >= 0 and 1 or -1, 0, 0)
+    else
+        side = Vector3.new(0, 0, toPlayer.Z >= 0 and 1 or -1)
+    end
+    lastCartSlot = cartSlot
+    xbowJob = {
+        steps = steps,
+        idx = 1,
+        nextTick = Controller.tickCount,
+        prevSlot = Hands.inv.selected,
+        floor = hit.pos,
+        fireFloor = hit.cell + side + Vector3.new(0.5, 1, 0.5),
+    }
+end
+
+local xbowBtn
+xbowGui, xbowBtn = makeFloatBtn("XBOW CART", startXbowCart, -350, function() return xbowLocked end)
+xbowGui.Enabled = false
+xbowBtn.TextSize = 11
+xbowBtn.TextWrapped = true
+
+local TT = {busy = false, last = -100}
+
+local function isTotemStack(stack)
+    if not stack then return false end
+    local def = Items.def(stack)
+    return def ~= nil and def.kind == "totem"
+end
+
+local function onTotemTick(state)
+    if not Cfg.AutoTotem or not state or not isAlive() or not u116_queue or TT.busy then return end
+    if isTotemStack(Hands.inv.offhand) then return end
+    local tick = Controller.tickCount
+    if tick - TT.last < 5 then return end
+    if u116_queue.select or u116_queue.swaps > 0 or u116_queue.attacks > 0 or u116_queue.uses > 0 then return end
+    local slot = hotbarKindSlot("totem")
+    if slot then
+        local prev = Hands.inv.selected
+        if prev ~= slot then
+            u116_queue.select = slot
+            pendingRestoreSlot = prev
+            pendingRestoreTick = tick + 1
+        end
+        u116_queue.swaps = u116_queue.swaps + 1
+        TT.last = tick
+        return
+    end
+    local invIndex = nil
+    for k, item in pairs(Hands.inv.inventory) do
+        if type(k) == "number" and isTotemStack(item) then
+            invIndex = k
+            break
+        end
+    end
+    if not invIndex or potionBusy or restocking then return end
+    TT.last = tick
+    TT.busy = true
+    task.spawn(function()
+        pcall(function()
+            local invSlot = invIndex + 10
+            Net.send({a = "inv", op = "open"})
+            task.wait(0.1)
+            invClick(invSlot)
+            if waitFor(function() return isTotemStack(Hands.inv.cursor) end, 0.8) then
+                invClick(10)
+                waitFor(function() return isTotemStack(Hands.inv.offhand) end, 0.8)
+                if Hands.inv.cursor ~= nil then
+                    invClick(invSlot)
+                    waitFor(function() return Hands.inv.cursor == nil end, 0.8)
+                end
+            end
+            Net.send({a = "inv", op = "close"})
+            task.wait(0.1)
+        end)
+        TT.busy = false
+    end)
+end
+
+table.insert(Controller.beforeTick, 5, onTotemTick)
+
+local AUTO = {
+    gappleHp = 10,
+    pearlHp = 6,
+    webRange = 4.3,
+    webLock = 100,
+    ga = {phase = 0, prev = nil, start = 0, last = -1000},
+    pearlLast = -1000,
+    webLast = {},
+}
+
+function AUTO.busy()
+    return u116_queue.select ~= nil or u116_queue.swaps > 0 or u116_queue.attacks > 0 or u116_queue.uses > 0
+end
+
+function AUTO.slotById(id)
+    return (findHotbarSlot(function(it) return it.id == id end))
+end
+
+function AUTO.nearest(state, radius)
+    local best, bestD = nil, radius
+    for _, t in ipairs(World.targets()) do
+        local d = (t.feet - state.pos).Magnitude
+        if d <= bestD then best, bestD = t, d end
+    end
+    return best, bestD
+end
+
+function AUTO.pearl(state)
+    if not Cfg.AutoPearl or not state or not isAlive() or not u116_queue then return end
+    local tick = Controller.tickCount
+    if tick - AUTO.pearlLast < 30 or AUTO.busy() then return end
+    local hp = LP.Character and LP.Character:GetAttribute("Health")
+    if type(hp) ~= "number" or hp > AUTO.pearlHp then return end
+    local enemy = AUTO.nearest(state, 10)
+    if not enemy then return end
+    local slot = AUTO.slotById("ender_pearl")
+    if not slot or (Hands.cooldownFraction("ender_pearl") or 0) > 0 then return end
+    local eye = Controller.eye()
+    if not eye then return end
+    local away = Vector3.new(state.pos.X - enemy.feet.X, 0, state.pos.Z - enemy.feet.Z)
+    if away.Magnitude < 1e-3 then away = Vector3.new(1, 0, 0) end
+    away = away.Unit
+    local bestYaw, bestClear = nil, nil
+    for _, off in ipairs({0, 35, -35, 70, -70}) do
+        local a = math.rad(off)
+        local d = Vector3.new(away.X * math.cos(a) - away.Z * math.sin(a), 0, away.X * math.sin(a) + away.Z * math.cos(a))
+        local hit = World.blockRay(eye, (d + Vector3.new(0, 0.45, 0)).Unit, 40, {"Solid"})
+        local clear = hit and hit.dist or 40
+        if not bestClear or clear > bestClear then
+            bestClear = clear
+            bestYaw = math.atan2(-d.X, -d.Z)
+        end
+    end
+    local prev = Hands.inv.selected
+    if prev ~= slot then
+        u116_queue.select = slot
+        pendingRestoreSlot = prev
+        pendingRestoreTick = tick + 1
+    end
+    silentLook(bestYaw, math.rad(25))
+    u116_queue.uses = u116_queue.uses + 1
+    AUTO.pearlLast = tick
+end
+
+function AUTO.gapple(state)
+    local ga = AUTO.ga
+    if not state or not isAlive() or not u116_queue then return end
+    local tick = Controller.tickCount
+    if ga.phase == 1 then
+        Input.setVirtual("use", true)
+        ga.phase = 2
+        return
+    end
+    if ga.phase == 2 then
+        if (Hands.using == nil and tick - ga.start > 8) or tick - ga.start > 70 then
+            Input.setVirtual("use", false)
+            if ga.prev and Hands.inv.selected ~= ga.prev then u116_queue.select = ga.prev end
+            ga.phase = 0
+            ga.last = tick
+        end
+        return
+    end
+    if not Cfg.SmartGapple or tick - ga.last < 40 or AUTO.busy() or Hands.using then return end
+    local char = LP.Character
+    local hp = char and char:GetAttribute("Health")
+    local absorb = (char and char:GetAttribute("Absorption")) or 0
+    if type(hp) ~= "number" or hp > AUTO.gappleHp or absorb >= 3 then return end
+    local enemy = AUTO.nearest(state, 20)
+    if not enemy and hp > 6 then return end
+    local slot
+    if hp <= 6 then
+        slot = AUTO.slotById("enchanted_golden_apple") or AUTO.slotById("golden_apple")
+    else
+        slot = AUTO.slotById("golden_apple") or AUTO.slotById("enchanted_golden_apple")
+    end
+    if not slot then return end
+    ga.prev = Hands.inv.selected
+    if ga.prev ~= slot then u116_queue.select = slot end
+    ga.phase = 1
+    ga.start = tick
+end
+
+function AUTO.web(state)
+    if not Cfg.AutoCobweb or not state or not isAlive() or not u116_queue or AUTO.busy() then return end
+    local eye = Controller.eye()
+    if not eye then return end
+    local slot = AUTO.slotById("cobweb")
+    if not slot then return end
+    local tick = Controller.tickCount
+    local best, bestD = nil, AUTO.webRange
+    for _, t in ipairs(World.targets()) do
+        local d = (t.feet - state.pos).Magnitude
+        if d <= bestD and (AUTO.webLast[t.id] or 0) <= tick then best, bestD = t, d end
+    end
+    if not best then return end
+    local delta = Vector3.new(best.feet.X, best.feet.Y - 0.05, best.feet.Z) - eye
+    if delta.Magnitude < 1e-4 then return end
+    local hit = World.blockRay(eye, delta.Unit, 4.5, {"Solid"})
+    if not hit or hit.normal.Y < 0.5 then return end
+    if math.abs(hit.pos.X - best.feet.X) > 0.9 or math.abs(hit.pos.Z - best.feet.Z) > 0.9 then return end
+    local prev = Hands.inv.selected
+    if prev ~= slot then
+        u116_queue.select = slot
+        pendingRestoreSlot = prev
+        pendingRestoreTick = tick + 1
+    end
+    local look = (hit.pos - eye).Unit
+    silentLook(math.atan2(-look.X, -look.Z), math.asin(math.clamp(look.Y, -0.999, 0.999)))
+    u116_queue.uses = u116_queue.uses + 1
+    AUTO.webLast[best.id] = tick + AUTO.webLock
+end
+
+table.insert(Controller.beforeTick, 6, AUTO.pearl)
+table.insert(Controller.beforeTick, 7, AUTO.gapple)
+table.insert(Controller.beforeTick, 8, AUTO.web)
+
+local AURA = {}
+
+function AURA.pick(eye)
+    local best, bestScore = nil, nil
+    for _, t in ipairs(World.targets()) do
+        local aimDir = getBestAimPointAndAngles(eye, t)
+        local hitDist = World.rayBox(eye, aimDir, t.feet, t.height, 0, t.width)
+        if hitDist and hitDist <= Config.REACH then
+            local wall = World.blockRay(eye, aimDir, hitDist, {"Solid"})
+            if not wall or wall.dist >= hitDist then
+                local hp = t.model and t.model:GetAttribute("Health")
+                local score = (type(hp) == "number" and hp or 20) * 100 + hitDist
+                if not bestScore or score < bestScore then best, bestScore = t, score end
+            end
+        end
+    end
+    return best
+end
+
+-- enemy inside reach: the aura is about to hit, so a sword may be equipped
+function AURA.enemyClose()
+    return getClosestTarget(Config.REACH, 360) ~= nil
+end
+
+function AURA.tick(state)
+    if not Cfg.KillAura or not state or not isAlive() or not u116_queue then return end
+    local tick = Controller.tickCount
+    if lastMaceSmashTick == tick or AUTO.busy() then return end
+    if Cfg.AutoMace and state.fallDistance > Cfg.MaceMinFall and not state.gliding then return end
+    local eye = Controller.eye()
+    if not eye then return end
+    local held = Hands.held()
+    local def = held and Items.def(held)
+    local weapon = def and (def.kind == "sword" or def.kind == "axe" or def.kind == "spear" or def.kind == "mace" or def.kind == "trident")
+    if not weapon then
+        if AURA.enemyClose() then
+            local sw = getBestSwordSlot()
+            if sw and Hands.inv.selected ~= sw then u116_queue.select = sw end
+        end
+        return
+    end
+    if Hands.strength(0) < 0.95 then return end
+    local target = AURA.pick(eye)
+    if not target then return end
+    local critReady = state.fallDistance > 0 and not state.onGround and not state.inWater and not state.sprinting
+    if not critReady then
+        if Cfg.AuraAutoCrit then
+            state.fallDistance = math.max(state.fallDistance, 0.2)
+            state.onGround = false
+            state.sprinting = false
+        elseif Cfg.AuraCritOnly then
+            return
+        end
+    end
+    local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, target)
+    if Hands.using and Hands.using.kind == "shield" then pcall(Hands.stopUsing, false) end
+    silentLook(aimYaw, aimPitch)
+    u116_queue.attacks = 1
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = Controller.look(), target = target})
+    end
+end
+
+table.insert(Controller.beforeTick, 9, AURA.tick)
+
+function MINI.stackAt(n)
+    if n <= 9 then return Hands.inv.hotbar[n] end
+    return Hands.inv.inventory[n - 10]
+end
+
+function MINI.refresh()
+    if not MINI.slots then return end
+    for n, data in pairs(MINI.slots) do
+        setSlot(data, MINI.stackAt(n))
+        data.slot.BackgroundTransparency = (MINI.sel == n) and 0.55 or 1
+    end
+end
+
+function MINI.move(src, dst)
+    MINI.moving = true
+    pcall(function()
+        Net.send({a = "inv", op = "open"})
+        task.wait(0.1)
+        invClick(src)
+        if waitFor(function() return Hands.inv.cursor ~= nil end, 0.8) then
+            invClick(dst)
+            waitFor(function() return MINI.stackAt(dst) ~= nil end, 0.8)
+            if Hands.inv.cursor ~= nil then
+                invClick(src)
+                waitFor(function() return Hands.inv.cursor == nil end, 0.8)
+            end
+        end
+        Net.send({a = "inv", op = "close"})
+        task.wait(0.1)
+    end)
+    MINI.moving = false
+    MINI.refresh()
+end
+
+function MINI.click(n)
+    if MINI.moving or potionBusy or restocking or TT.busy then return end
+    if not MINI.sel then
+        if MINI.stackAt(n) then MINI.sel = n end
+        MINI.refresh()
+        return
+    end
+    if MINI.sel == n then
+        MINI.sel = nil
+        MINI.refresh()
+        return
+    end
+    local src = MINI.sel
+    MINI.sel = nil
+    MINI.refresh()
+    task.spawn(MINI.move, src, n)
+end
+
+MINI.slots = {}
+MINI.sel = nil
+MINI.moving = false
+
+MINI.gui = Instance.new("ScreenGui")
+MINI.gui.Name = "ManeMiniInv"
+MINI.gui.ResetOnSpawn = false
+MINI.gui.Enabled = false
+MINI.gui.DisplayOrder = 6
+MINI.gui.Parent = LP:WaitForChild("PlayerGui")
+
+MINI.ok, MINI.err = pcall(function()
+local miniFrame = Instance.new("Frame")
+miniFrame.Size = UDim2.new(0, 284, 0, 190)
+miniFrame.Position = UDim2.new(1, -300, 0.5, -95)
+miniFrame.BackgroundColor3 = Color3.fromRGB(13, 13, 17)
+miniFrame.BackgroundTransparency = 0.1
+miniFrame.BorderSizePixel = 0
+miniFrame.Parent = MINI.gui
+local miniCorner = Instance.new("UICorner")
+miniCorner.CornerRadius = UDim.new(0, 10)
+miniCorner.Parent = miniFrame
+local miniStroke = Instance.new("UIStroke")
+miniStroke.Color = Color3.fromRGB(50, 50, 80)
+miniStroke.Thickness = 1
+miniStroke.Parent = miniFrame
+
+local miniHeader = Instance.new("TextLabel")
+miniHeader.Size = UDim2.new(1, 0, 0, 22)
+miniHeader.BackgroundTransparency = 1
+miniHeader.Font = Enum.Font.GothamBold
+miniHeader.TextSize = 12
+miniHeader.TextColor3 = Color3.fromRGB(235, 235, 240)
+miniHeader.Text = "Inventory"
+miniHeader.Parent = miniFrame
+
+local miniHotbar = Instance.new("Frame")
+miniHotbar.Position = UDim2.new(0, 13, 0, 26)
+miniHotbar.Size = UDim2.new(1, -26, 0, 32)
+miniHotbar.BackgroundTransparency = 1
+miniHotbar.Parent = miniFrame
+local hotLayout = Instance.new("UIListLayout")
+hotLayout.FillDirection = Enum.FillDirection.Horizontal
+hotLayout.SortOrder = Enum.SortOrder.LayoutOrder
+hotLayout.Padding = UDim.new(0, 3)
+hotLayout.Parent = miniHotbar
+
+local miniGrid = Instance.new("Frame")
+miniGrid.Position = UDim2.new(0, 13, 0, 66)
+miniGrid.Size = UDim2.new(1, -26, 0, 108)
+miniGrid.BackgroundTransparency = 1
+miniGrid.Parent = miniFrame
+local gridLayout = Instance.new("UIGridLayout")
+gridLayout.CellSize = UDim2.new(0, 26, 0, 32)
+gridLayout.CellPadding = UDim2.new(0, 3, 0, 3)
+gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+gridLayout.Parent = miniGrid
+
+local function miniSlot(parent, order, n)
+    local data = makeSlot(parent, order, 26, true)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 1, 0)
+    btn.BackgroundTransparency = 1
+    btn.Text = ""
+    btn.ZIndex = 20
+    btn.Parent = data.slot
+    btn.Activated:Connect(function() MINI.click(n) end)
+    MINI.slots[n] = data
+end
+
+for i = 1, 9 do miniSlot(miniHotbar, i, i) end
+for k = 1, 27 do miniSlot(miniGrid, k, k + 10) end
+
+local miniDragging, miniDragStart, miniDragPos = false, nil, nil
+miniHeader.InputBegan:Connect(function(i)
+    if MINI.locked then return end
+    if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+        miniDragging = true
+        miniDragStart = i.Position
+        miniDragPos = miniFrame.Position
+    end
+end)
+miniHeader.InputChanged:Connect(function(i)
+    if miniDragging and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement) then
+        local d = i.Position - miniDragStart
+        miniFrame.Position = UDim2.new(miniDragPos.X.Scale, miniDragPos.X.Offset + d.X, miniDragPos.Y.Scale, miniDragPos.Y.Offset + d.Y)
+    end
+end)
+miniHeader.InputEnded:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+        miniDragging = false
+    end
+end)
+miniHeader.Active = true
+
+if type(Hands.onChanged) == "table" then table.insert(Hands.onChanged, MINI.refresh) end
+MINI.clock = 0
+track(RunService.Heartbeat:Connect(function(dt)
+    if not MINI.gui.Enabled then return end
+    MINI.clock = MINI.clock + dt
+    if MINI.clock < 0.5 then return end
+    MINI.clock = 0
+    MINI.refresh()
+end))
+end)
+if not MINI.ok then warn("[maneclient] mini inventory: " .. tostring(MINI.err)) end
+
+do
+    local savedRole = loadFromFile("rolecolor")
+    if type(savedRole) == "table" then ROLE.apply(savedRole) end
+end
+
+if ROLE.url ~= "" then
+    task.spawn(function()
+        while ROLE.alive do
+            local ok, body = pcall(function() return game:HttpGet(ROLE.url, true) end)
+            if ok and type(body) == "string" then
+                local okJ, data = pcall(EspHttp.JSONDecode, EspHttp, body)
+                if okJ and type(data) == "table" then
+                    if ROLE.isOwner() then data.owner = nil end
+                    ROLE.apply(data)
+                end
+            end
+            task.wait(60)
+        end
+    end)
+end
+
+if ROLE.isOwner() then
+    local okOwner, errOwner = pcall(function()
+    SettingsTab:Section({ Title = "Owner" })
+    SettingsTab:Colorpicker({
+        Title = "Owner Tag Color",
+        Desc = "Sets the color of your Owner tag.",
+        Default = ROLE.colors.owner,
+        Callback = function(color)
+            ROLE.colors.owner = color
+            saveToFile("rolecolor", {owner = "#" .. color:ToHex()})
+        end,
+    })
+    SettingsTab:Button({
+        Title = "Copy Color JSON",
+        Desc = "Copies the owner color as JSON for the shared color file.",
+        Icon = "copy",
+        Callback = function()
+            local ok = pcall(setclipboard, '{"owner":"#' .. ROLE.colors.owner:ToHex() .. '"}')
+            notify("Owner", ok and "Color JSON copied" or "Clipboard is not available on this executor")
+        end,
+    })
+    end)
+    if not okOwner then warn("[maneclient] owner color picker: " .. tostring(errOwner)) end
+end
+
+ROLE.gui = Instance.new("ScreenGui")
+ROLE.gui.Name = "ManeRoleGui"
+ROLE.gui.ResetOnSpawn = false
+ROLE.gui.IgnoreGuiInset = true
+ROLE.gui.DisplayOrder = 4
+ROLE.gui.Parent = LP:WaitForChild("PlayerGui")
+
+track(Players.PlayerRemoving:Connect(function(p)
+    local t = ROLE.tags[p]
+    if t then
+        t:Destroy()
+        ROLE.tags[p] = nil
+    end
+end))
+
+track(RunService.RenderStepped:Connect(function()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    for _, player in ipairs(Players:GetPlayers()) do
+        local role = player ~= LP and ROLE.of(player)
+        local tag = ROLE.tags[player]
+        local char = player.Character
+        local head = char and char:FindFirstChild("Head")
+        local holder = activeESP[player]
+        local viaEsp = espEnabled and holder ~= nil and holder.Visible
+        if role and head and not viaEsp then
+            if not tag then
+                tag = ROLE.pill(ROLE.gui, role, 0)
+                tag.AnchorPoint = Vector2.new(0.5, 1)
+                ROLE.tags[player] = tag
+            end
+            tag.BackgroundColor3 = ROLE.colors[role.key]
+            local screen, visible = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 1.6, 0))
+            local near = (head.Position - cam.CFrame.Position).Magnitude <= 500
+            tag.Visible = visible and screen.Z > 0 and near
+            if tag.Visible then tag.Position = UDim2.fromOffset(screen.X, screen.Y) end
+        elseif tag then
+            tag.Visible = false
+        end
+    end
+end))
+
+unloadManeClient = function()
+    for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
+    connections = {}
+    for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
+        for i = #list, 1, -1 do
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AURA.tick then table.remove(list, i) end
+        end
+    end
+    stopElytraChain()
+    if xbowJob then finishXbow(xbowJob) end
+    lastCartSlot = nil
+    if AUTO.ga.phase ~= 0 then Input.setVirtual("use", false) end
+    for i = #Hands.onChanged, 1, -1 do
+        if Hands.onChanged[i] == MINI.refresh then table.remove(Hands.onChanged, i) end
+    end
+    if MINI.gui then MINI.gui:Destroy() end
+    ROLE.alive = false
+    if ROLE.gui then ROLE.gui:Destroy() end
+    onPostTick()
+    _G.ManeAutoPotion = false
+    espEnabled = false
+    for player in pairs(activeESP) do removeESP(player) end
+    for _, kb in ipairs(keybindData) do
+        if kb.gui then kb.gui:Destroy() end
+    end
+    if lungeGui then lungeGui:Destroy() end
+    if potionFloatGui then potionFloatGui:Destroy() end
+    if espGui then espGui:Destroy() end
+    if elyGui then elyGui:Destroy() end
+    if xbowGui then xbowGui:Destroy() end
+    if K.miniGui then K.miniGui:Destroy() end
+    if K.akGui then K.akGui:Destroy() end
+    if K.webGui then K.webGui:Destroy() end
+    if K.akRestore then pcall(K.akRestore) end
+    pcall(function() Window:Destroy() end)
+    env.ManeClientUnload = nil
+end
+env.ManeClientUnload = unloadManeClient
