@@ -306,6 +306,15 @@ local function queueMaceSmash(target)
     local effFall = Cfg.MaceFallSpoof and math.max(state.fallDistance, Cfg.MaceSpoofHeight) or state.fallDistance
     local maceSlot = getBestMaceSlot(effFall)
     if not maceSlot then return false end
+    -- stun slam: a shielding target takes an axe hit first, the mace follows about 0.1s later
+    local followUp = false
+    if K.slam then
+        if os.clock() < K.slam.at and os.clock() - K.slam.started < 1 then return false end
+        K.slam = nil
+        followUp = true
+    elseif K.stunSlamStart(target) then
+        return true
+    end
     local origSlot = Hands.inv.selected
     if Hands.using and Hands.using.kind == "shield" then pcall(Hands.stopUsing, false) end
     if maceSlot ~= origSlot then
@@ -314,7 +323,7 @@ local function queueMaceSmash(target)
             pendingRestoreSlot = getBestSwordSlot() or origSlot
             pendingRestoreTick = Controller.tickCount + 1
         end
-        if not Cfg.Mace1TickSwap then return true end
+        if not Cfg.Mace1TickSwap and not followUp then return true end
     end
     if Cfg.MaceFallSpoof then
         state.fallDistance = math.max(state.fallDistance, Cfg.MaceSpoofHeight)
@@ -384,6 +393,37 @@ local function getShieldBreakSlot()
         local def = Items.def(it)
         return def and def.disablesShield == true
     end))
+end
+
+-- Stun slam | called from queueMaceSmash, so it covers AutoMace and the Ely chain and has no setting of its own
+K.STUN_GAP = 0.1
+K.slam = nil
+
+function K.stunSlamStart(target)
+    if not target or not target.model or not u116_queue then return false end
+    if target.model:GetAttribute("Using") ~= "shield" then return false end
+    if (K.shieldLock[target.id] or 0) > Controller.tickCount then return false end
+    local axeSlot = getShieldBreakSlot()
+    local eye = Controller.eye()
+    if not axeSlot or not eye then return false end
+    local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, target)
+    if Hands.using and Hands.using.kind == "shield" then pcall(Hands.stopUsing, false) end
+    if Hands.inv.selected ~= axeSlot then u116_queue.select = axeSlot end
+    if savedYaw == nil then
+        savedYaw = Controller.yaw
+        savedPitch = Controller.pitch
+    end
+    Controller.yaw = aimYaw
+    Controller.pitch = aimPitch
+    u116_queue.attacks = 1
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = Controller.look(), target = target})
+    end
+    K.lastShieldHitTick = Controller.tickCount
+    K.shieldLock[target.id] = Controller.tickCount + K.SHIELD_RELOCK_TICKS
+    K.slam = {at = os.clock() + K.STUN_GAP, started = os.clock()}
+    return true
 end
 
 local function onShieldTick(state)
@@ -1196,11 +1236,6 @@ local MainTab = Window:Tab({
     Icon = "star",
 })
 
-local BotTab = Window:Tab({
-    Title = "Bot",
-    Icon = "bot",
-})
-
 local CombatTab = Window:Tab({
     Title = "Combat",
     Icon = "swords",
@@ -1403,15 +1438,6 @@ SettingsTab:Toggle({
 
 SettingsTab:Section({ Title = "Xbow Cart" })
 
-SettingsTab:Toggle({
-    Title = "Xbow Cart Button",
-    Desc = "Shows the floating XBOW CART button.",
-    Default = false,
-    Callback = function(val)
-        if xbowGui then xbowGui.Enabled = val end
-    end,
-})
-
 SettingsTab:Slider({
     Title = "Xbow Cart Step Delay",
     Desc = "Ticks between rail, cart, fire and shot. 1 is fastest, raise it if a step misfires.",
@@ -1482,6 +1508,15 @@ SettingsTab:Toggle({
 })
 
 CombatTab:Toggle({
+    Title = "Xbow Cart Button",
+    Desc = "Shows the floating XBOW CART button.",
+    Default = false,
+    Callback = function(val)
+        if xbowGui then xbowGui.Enabled = val end
+    end,
+})
+
+CombatTab:Toggle({
     Title = "Auto Totem",
     Desc = "Keeps a totem of undying in your offhand and refills it after one pops.",
     Default = false,
@@ -1523,6 +1558,15 @@ MainTab:Toggle({
     Default = false,
     Callback = function(val)
         Cfg.AutoPearl = val
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Pearl Catching Button",
+    Desc = "Shows a floating CATCH button. One tap: silent aim straight up, throw an ender pearl, then a wind charge. Needs both in the hotbar.",
+    Default = false,
+    Callback = function(val)
+        if K.catchGui then K.catchGui.Enabled = val end
     end,
 })
 
@@ -2922,148 +2966,12 @@ end, -590, function() return K.cobwebLocked end)
 K.webGui.Enabled = false
 K.webBtn.TextSize = 12
 
--- Bot tab | the game's own character roster: pick a character, read the kit, see which mode that kit plays
-K.bot = {byName = {}, names = {}}
-
--- the roster module is found at runtime by its shape (List, ById, Roles, displayName), no hardcoded path
-function K.bot.findRoster()
-    local function isRoster(m)
-        return type(m) == "table" and type(rawget(m, "List")) == "table" and type(rawget(m, "ById")) == "table"
-            and type(rawget(m, "Roles")) == "table" and type(rawget(m, "displayName")) == "function"
-    end
-    if getloadedmodules then
-        for _, inst in ipairs(getloadedmodules()) do
-            local ok, m = pcall(require, inst)
-            if ok and isRoster(m) then return m end
-        end
-    end
-    for _, inst in ipairs(Shared:GetDescendants()) do
-        if inst:IsA("ModuleScript") then
-            local ok, m = pcall(require, inst)
-            if ok and isRoster(m) then return m end
-        end
-    end
-    return nil
-end
-
-function K.bot.itemName(stack)
-    if not stack then return "empty" end
-    local ok, name = pcall(function() return K.bot.items.displayName(stack) end)
-    local label = (ok and type(name) == "string" and name ~= "") and name or tostring(stack.id)
-    if (stack.count or 1) > 1 then label = label .. " x" .. stack.count end
-    return label
-end
-
--- every item id the character carries: hotbar, inventory, offhand, armor
-function K.bot.allIds(char)
-    local list = {}
-    local function add(stack)
-        if type(stack) == "table" and stack.id then table.insert(list, tostring(stack.id)) end
-    end
-    for i = 1, 9 do add(char.hotbar and char.hotbar[i]) end
-    for _, st in pairs(char.inventory or {}) do add(st) end
-    add(char.offhand)
-    for _, st in pairs(char.armor or {}) do add(st) end
-    return list
-end
-
--- kit -> mode, matched on item ids. The first match is the main mode.
-function K.bot.modesOf(char)
-    local ids = K.bot.allIds(char)
-    local function has(needle)
-        for _, id in ipairs(ids) do
-            if id:find(needle, 1, true) then return true end
-        end
-        return false
-    end
-    local modes = {}
-    if has("elytra") and has("mace") then table.insert(modes, {"Elytra mace", "ELY MACE button"}) end
-    if has("crossbow") and has("rail") and has("tnt_minecart") then table.insert(modes, {"Xbow cart", "XBOW CART button"}) end
-    if has("spear") and has("wind_charge") then table.insert(modes, {"Spear lunge", "LUNGE button"}) end
-    if has("mace") and not has("elytra") then table.insert(modes, {"Mace", "Auto Mace"}) end
-    if has("spear") and not has("wind_charge") then table.insert(modes, {"Spear", "none"}) end
-    if has("bow") and not has("crossbow") then table.insert(modes, {"Bow", "none"}) end
-    if has("sword") or has("_axe") then table.insert(modes, {"Sword and axe", "Kill Aura"}) end
-    if #modes == 0 then table.insert(modes, {"Unknown", "none"}) end
-    return modes
-end
-
-function K.bot.describe(char)
-    local modes = K.bot.modesOf(char)
-    local also = {}
-    for i = 2, #modes do table.insert(also, modes[i][1]) end
-    local lines = {
-        "Role: " .. tostring(char.role or "none"),
-        tostring(char.blurb or ""),
-        "Mode: " .. modes[1][1] .. (#also > 0 and (" (also: " .. table.concat(also, ", ") .. ")") or ""),
-        "Hub feature that fits: " .. modes[1][2],
-    }
-    local hot = {}
-    for i = 1, 9 do
-        local st = char.hotbar and char.hotbar[i]
-        if st then table.insert(hot, i .. ": " .. K.bot.itemName(st)) end
-    end
-    table.insert(lines, "Hotbar: " .. (#hot > 0 and table.concat(hot, " | ") or "empty"))
-    table.insert(lines, "Offhand: " .. K.bot.itemName(char.offhand))
-    local armor = {}
-    for _, slot in ipairs({"head", "chest", "legs", "feet"}) do
-        local st = char.armor and char.armor[slot]
-        if st then table.insert(armor, K.bot.itemName(st)) end
-    end
-    table.insert(lines, "Armor: " .. (#armor > 0 and table.concat(armor, ", ") or "none"))
-    return table.concat(lines, "\n"), modes[1][1]
-end
-
-function K.bot.setText(element, title, desc)
-    pcall(function() element:SetTitle(title) end)
-    pcall(function() element:SetDesc(desc) end)
-end
-
-do
-    local roster = K.bot.findRoster()
-    K.bot.items = Items
-
-    if not roster then
-        BotTab:Paragraph({
-            Title = "Bot",
-            Desc = "Character roster not found in this game build, so the picker is disabled.",
-        })
-        warn("[maneclient] bot tab: character roster module not found")
-    else
-        for _, char in ipairs(roster.List) do
-            local name = tostring(char.name or char.id)
-            K.bot.byName[name] = char
-            table.insert(K.bot.names, name)
-        end
-
-        local statusPara = BotTab:Paragraph({
-            Title = "Bot: no character picked",
-            Desc = "Status: not running. This tab previews a character's kit and the mode it plays.",
-        })
-        local kitPara = BotTab:Paragraph({
-            Title = "Kit",
-            Desc = "Pick a character below.",
-        })
-
-        local function pick(name)
-            local char = K.bot.byName[name]
-            if not char then return end
-            local text, mode = K.bot.describe(char)
-            K.bot.setText(statusPara, "Bot: " .. name, "Status: not running. Mode: " .. mode)
-            K.bot.setText(kitPara, name .. " kit", text)
-        end
-
-        BotTab:Dropdown({
-            Title = "Character",
-            Desc = "Characters from the game's roster, with their own inventory.",
-            Values = K.bot.names,
-            Value = K.bot.names[1],
-            SearchBarEnabled = true,
-            Callback = pick,
-        })
-        if K.bot.names[1] then pick(K.bot.names[1]) end
-    end
-end
+-- Pearl Catching button: one tap runs the sequence once
+K.catchGui, K.catchBtn = makeFloatBtn("CATCH", function()
+    K.catchStart()
+end, -670)
+K.catchGui.Enabled = false
+K.catchBtn.TextSize = 12
 
 local function startXbowCart()
     if xbowJob or not isAlive() then return end
@@ -3187,10 +3095,8 @@ local AUTO = {
     gappleHp = 10,
     pearlHp = 6,
     webRange = 4.3,
-    webLock = 100,
     ga = {phase = 0, prev = nil, start = 0, last = -1000},
     pearlLast = -1000,
-    webLast = {},
 }
 
 function AUTO.busy()
@@ -3296,7 +3202,7 @@ function AUTO.webTry(state)
     local best, bestD = nil, AUTO.webRange
     for _, t in ipairs(World.targets()) do
         local d = (t.feet - state.pos).Magnitude
-        if d <= bestD and (AUTO.webLast[t.id] or 0) <= tick then best, bestD = t, d end
+        if d <= bestD then best, bestD = t, d end
     end
     if not best then return end
     local delta = Vector3.new(best.feet.X, best.feet.Y - 0.05, best.feet.Z) - eye
@@ -3313,7 +3219,6 @@ function AUTO.webTry(state)
     local look = (hit.pos - eye).Unit
     silentLook(math.atan2(-look.X, -look.Z), math.asin(math.clamp(look.Y, -0.999, 0.999)))
     u116_queue.uses = u116_queue.uses + 1
-    AUTO.webLast[best.id] = tick + AUTO.webLock
     return true
 end
 
@@ -3333,9 +3238,56 @@ function AUTO.web(state)
     end
 end
 
+-- Pearl Catching | silent aim straight up, throw an ender pearl, then a wind charge about 0.1s later
+K.CATCH_GAP = 0.1
+K.catchJob = nil
+
+function K.catchStart()
+    if K.catchJob then return end
+    K.catchJob = {phase = 1, at = 0, started = os.clock(), prev = nil}
+end
+
+function AUTO.catch(state)
+    local job = K.catchJob
+    if not job then return end
+    if not state or not isAlive() or not u116_queue or os.clock() - job.started > 2 then
+        K.catchJob = nil
+        return
+    end
+    if os.clock() < job.at or AUTO.busy() then return end
+    local id = job.phase == 1 and "ender_pearl" or "wind_charge"
+    local slot = AUTO.slotById(id)
+    if not slot then
+        K.catchJob = nil
+        if K.notifyFn then K.notifyFn("Pearl Catching", "Hotbar needs ender_pearl and wind_charge") end
+        return
+    end
+    if (Hands.cooldownFraction(id) or 0) > 0 then
+        K.catchJob = nil
+        if K.notifyFn then K.notifyFn("Pearl Catching", id .. " is on cooldown") end
+        return
+    end
+    local prev = Hands.inv.selected
+    if job.phase == 1 then job.prev = prev end
+    if prev ~= slot then u116_queue.select = slot end
+    silentLook(Controller.yaw, math.rad(89))
+    u116_queue.uses = u116_queue.uses + 1
+    if job.phase == 1 then
+        job.phase = 2
+        job.at = os.clock() + K.CATCH_GAP
+    else
+        if job.prev and job.prev ~= slot then
+            pendingRestoreSlot = job.prev
+            pendingRestoreTick = Controller.tickCount + 1
+        end
+        K.catchJob = nil
+    end
+end
+
 table.insert(Controller.beforeTick, 6, AUTO.pearl)
 table.insert(Controller.beforeTick, 7, AUTO.gapple)
 table.insert(Controller.beforeTick, 8, AUTO.web)
+table.insert(Controller.beforeTick, AUTO.catch)
 
 local AURA = {}
 
@@ -3655,7 +3607,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
@@ -3682,6 +3634,7 @@ unloadManeClient = function()
     if xbowGui then xbowGui:Destroy() end
     if K.miniGui then K.miniGui:Destroy() end
     if K.webGui then K.webGui:Destroy() end
+    if K.catchGui then K.catchGui:Destroy() end
     if K.akRestore then pcall(K.akRestore) end
     pcall(function() Window:Destroy() end)
     env.ManeClientUnload = nil
