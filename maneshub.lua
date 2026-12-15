@@ -9,6 +9,9 @@ K.lunge_speed = 0.1
 K.lunge_locked = false
 K.lunge_debounce = false
 K.cobwebLocked = false
+K.catchLocked = false
+K.invLocked = false
+K.instaLocked = false
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -73,6 +76,7 @@ local Cfg = {
     ShieldBreaker       = false,
     AutoTotem           = false,
     AutoCobweb          = false,
+    AutoEscapeWeb       = false,
     AntiKB              = false,
     XbowAntiKB          = true,
     SmartGapple         = false,
@@ -1329,7 +1333,7 @@ K.miniGui, K.miniBtn = makeFloatBtn("INV", function()
     if not MINI.gui then return end
     MINI.gui.Enabled = not MINI.gui.Enabled
     if MINI.gui.Enabled then MINI.refresh() end
-end, -430)
+end, -430, function() return K.invLocked end)
 K.miniGui.Enabled = false
 
 -- LUNGE SECTION
@@ -1466,6 +1470,15 @@ SettingsTab:Toggle({
     end,
 })
 
+SettingsTab:Toggle({
+    Title = "Lock Insta Cart Button",
+    Desc = "Pins the INSTA CART button so taps never drag it.",
+    Default = false,
+    Callback = function(val)
+        K.instaLocked = val
+    end,
+})
+
 SettingsTab:Section({ Title = "Mini Inventory" })
 
 MainTab:Toggle({
@@ -1499,6 +1512,15 @@ SettingsTab:Toggle({
 })
 
 SettingsTab:Toggle({
+    Title = "Lock Inventory Button",
+    Desc = "Pins the INV button so taps never drag it.",
+    Default = false,
+    Callback = function(val)
+        K.invLocked = val
+    end,
+})
+
+SettingsTab:Toggle({
     Title = "Lock Window",
     Desc = "Pins the mini inventory so its title bar never drags it.",
     Default = false,
@@ -1513,6 +1535,15 @@ CombatTab:Toggle({
     Default = false,
     Callback = function(val)
         if xbowGui then xbowGui.Enabled = val end
+    end,
+})
+
+CombatTab:Toggle({
+    Title = "Insta Cart Button",
+    Desc = "Shows a floating INSTA CART button: rail, TNT cart, then a normal bow drawn for 0.2s and released at the cart. Needs rail, TNT minecart, bow and arrows in the hotbar.",
+    Default = false,
+    Callback = function(val)
+        if K.instaGui then K.instaGui.Enabled = val end
     end,
 })
 
@@ -1544,6 +1575,15 @@ MainTab:Toggle({
 })
 
 MainTab:Toggle({
+    Title = "Auto Escape Cobweb",
+    Desc = "Stuck in a cobweb: takes a water bucket from your inventory to the hotbar if needed, then places the water at your feet.",
+    Default = false,
+    Callback = function(val)
+        Cfg.AutoEscapeWeb = val
+    end,
+})
+
+MainTab:Toggle({
     Title = "Smart Gapple",
     Desc = "Eats a golden apple when health is low and an enemy is near. Uses the enchanted one when you are very low.",
     Default = false,
@@ -1567,6 +1607,15 @@ MainTab:Toggle({
     Default = false,
     Callback = function(val)
         if K.catchGui then K.catchGui.Enabled = val end
+    end,
+})
+
+MainTab:Toggle({
+    Title = "Lock Pearl Catching Button",
+    Desc = "Pins the CATCH button so taps never drag it.",
+    Default = false,
+    Callback = function(val)
+        K.catchLocked = val
     end,
 })
 
@@ -2409,7 +2458,6 @@ local lastPotionThrow = {
     swiftness       = 0,
     fire_resistance = 0,
 }
-K.POTION_COOLDOWN = 30
 local potionBusy = false
 
 local function findPotionInHotbar(potionType)
@@ -2450,41 +2498,33 @@ K.POTION_ORDER = {"swiftness", "strength", "fire_resistance"}
 K.POTION_NAMES = {swiftness = "Speed", strength = "Strength", fire_resistance = "Fire Resistance"}
 K.potionWarn = {}
 
+-- the Effects attribute on your character lists the active effects by name, the string the game's own effect HUD reads
+K.POTION_EFFECT = {swiftness = {"speed", "swiftness"}, strength = {"strength"}, fire_resistance = {"fire_resistance"}}
+K.potionRetry = {}
+
+local function potionEffectActive(potionType)
+    local char = LP.Character
+    local raw = char and char:GetAttribute("Effects")
+    if type(raw) ~= "string" then return false end
+    for _, name in ipairs(K.POTION_EFFECT[potionType] or {potionType}) do
+        if raw:find(name, 1, true) then return true end
+    end
+    return false
+end
+
+-- dueOnly: the effect has run out, nothing was thrown in the last 3s, and a failed attempt is not retried for 10s
 local function enabledPotionTypes(dueOnly)
     local list = {}
     for _, potionType in ipairs(K.POTION_ORDER) do
-        if potionEnabled[potionType] and (not dueOnly or tick() - lastPotionThrow[potionType] >= K.POTION_COOLDOWN) then
-            table.insert(list, potionType)
+        if potionEnabled[potionType] then
+            if not dueOnly or (not potionEffectActive(potionType)
+                and tick() - lastPotionThrow[potionType] >= 3
+                and tick() >= (K.potionRetry[potionType] or 0)) then
+                table.insert(list, potionType)
+            end
         end
     end
     return list
-end
-
--- aim up once, then select each slot and use it one tick apart
-local function lobPotions(list)
-    local origPitch = Controller.pitch
-    Controller.pitch = math.rad(-80)
-    for _, entry in ipairs(list) do
-        local startStack = Hands.inv.hotbar[entry.slot]
-        local startCount = startStack and (startStack.count or 1) or 1
-        local function consumed()
-            local it = Hands.inv.hotbar[entry.slot]
-            return it == nil or it.id ~= "splash_potion" or it.potion ~= entry.type or (it.count or 1) < startCount
-        end
-        for attempt = 1, 2 do
-            Hands.select(entry.slot)
-            task.wait(0.05)
-            Input.setVirtual("use", true)
-            if u116_queue then
-                waitFor(function() return u116_queue.uses == 0 end, 0.4)
-            end
-            task.wait(0.03)
-            Input.setVirtual("use", false)
-            if waitFor(consumed, 0.9) then break end
-        end
-        entry.done = consumed()
-    end
-    Controller.pitch = origPitch
 end
 
 -- inventory slots: hotbar 1-9, offhand 10, main inventory 11-37 (index + 10), armor 101-104
@@ -2512,22 +2552,18 @@ local function pickParkingSlots(count, reserved, prevSlot)
     return slots
 end
 
--- every due potion goes out first; the hotbar items the potions displaced only come back afterwards
+-- Potions | one tap: park every wanted potion on the hotbar with hotbar-number swaps (no cursor), splash them one per
+-- tick from K.potionTick, then swap everything back
 local function throwPotions(types)
     if potionBusy or not isAlive() then return end
     potionBusy = true
-
     local prevSlot = Hands.inv.selected
-    local list = {}
-    local pending = {}
-    local reserved = {}
-    local parked = {}
-    local missing = {}
     local order = {}
     for i, t in ipairs(K.POTION_ORDER) do order[t] = i end
+    local list, pending, reserved, missing, parked = {}, {}, {}, {}, {}
 
-    for _, potionType in ipairs(types) do
-        if tick() - lastPotionThrow[potionType] >= K.POTION_COOLDOWN then
+    local ok, err = pcall(function()
+        for _, potionType in ipairs(types) do
             local hb = findPotionInHotbar(potionType)
             if hb then
                 table.insert(list, {slot = hb, type = potionType})
@@ -2535,103 +2571,76 @@ local function throwPotions(types)
             else
                 local idx = findPotionInInventory(potionType)
                 if idx then
-                    table.insert(pending, {potionType = potionType, invSlot = idx + 10})
+                    table.insert(pending, {type = potionType, invSlot = idx + 10})
                 else
                     table.insert(missing, potionType)
                 end
             end
         end
-    end
 
-    local guard = 0
-    repeat
-        guard = guard + 1
         if #pending > 0 then
             local targets = pickParkingSlots(#pending, reserved, prevSlot)
-            if #targets > 0 then
-                Net.send({a = "inv", op = "open"})
-                task.wait(0.1)
-                local ti = 1
-                local remaining = {}
-                for _, mv in ipairs(pending) do
-                    local hbSlot = targets[ti]
-                    if not hbSlot then
-                        table.insert(remaining, mv)
-                    else
-                        local displaced = Hands.inv.hotbar[hbSlot]
-                        invClick(mv.invSlot)
-                        local placed = false
-                        if waitFor(function() return isPotion(Hands.inv.cursor, mv.potionType) end, 0.8) then
-                            invClick(hbSlot)
-                            placed = waitFor(function() return isPotion(Hands.inv.hotbar[hbSlot], mv.potionType) end, 0.8)
-                            if Hands.inv.cursor ~= nil then
-                                invClick(mv.invSlot)
-                                waitFor(function() return Hands.inv.cursor == nil end, 0.8)
-                            end
-                        end
-                        if placed then
-                            ti = ti + 1
-                            reserved[hbSlot] = true
-                            table.insert(parked, {slot = hbSlot, invSlot = mv.invSlot, displaced = displaced})
-                            table.insert(list, {slot = hbSlot, type = mv.potionType})
-                        else
-                            table.insert(missing, mv.potionType)
-                        end
-                    end
+            Net.send({a = "inv", op = "open"})
+            task.wait(0.08)
+            for i, mv in ipairs(pending) do
+                local hb = targets[i]
+                if hb then
+                    Net.send({a = "inv", op = "key", slot = mv.invSlot, target = hb})
+                    table.insert(parked, {slot = hb, invSlot = mv.invSlot, type = mv.type})
+                else
+                    table.insert(missing, mv.type)
                 end
-                Net.send({a = "inv", op = "close"})
-                task.wait(0.1)
-                pending = remaining
-            else
-                for _, mv in ipairs(pending) do table.insert(missing, mv.potionType) end
-                pending = {}
+            end
+            -- a swap is its own inverse, so a late one is waited for and never sent twice
+            waitFor(function()
+                for _, p in ipairs(parked) do
+                    if not isPotion(Hands.inv.hotbar[p.slot], p.type) then return false end
+                end
+                return true
+            end, 1.0)
+            Net.send({a = "inv", op = "close"})
+            for _, p in ipairs(parked) do
+                if isPotion(Hands.inv.hotbar[p.slot], p.type) then
+                    p.landed = true
+                    table.insert(list, {slot = p.slot, type = p.type})
+                else
+                    table.insert(missing, p.type)
+                end
             end
         end
+
         if #list > 0 then
             table.sort(list, function(a, b) return order[a.type] < order[b.type] end)
-            lobPotions(list)
+            K.potionJob = {items = list, idx = 1, tries = 0, started = os.clock(), prev = prevSlot}
+            waitFor(function() return K.potionJob == nil end, 5)
+            K.potionJob = nil
             for _, e in ipairs(list) do
                 if e.done then
                     lastPotionThrow[e.type] = tick()
                 else
                     table.insert(missing, e.type)
                 end
-                reserved[e.slot] = nil
             end
-            list = {}
+        end
+
+        local back = {}
+        for _, p in ipairs(parked) do
+            if p.landed then table.insert(back, p) end
+        end
+        if #back > 0 then
+            Net.send({a = "inv", op = "open"})
+            task.wait(0.08)
+            for _, p in ipairs(back) do
+                Net.send({a = "inv", op = "key", slot = p.invSlot, target = p.slot})
+            end
             task.wait(0.15)
+            Net.send({a = "inv", op = "close"})
         end
-    until #pending == 0 or guard >= 4
+    end)
+    if not ok then warn("[maneclient] potions: " .. tostring(err)) end
 
-    local restore = {}
-    for _, p in ipairs(parked) do
-        if p.displaced then table.insert(restore, p) end
-    end
-    if #restore > 0 then
-        waitFor(function()
-            for _, p in ipairs(restore) do
-                local now = Hands.inv.hotbar[p.slot]
-                if now ~= nil and now.id == "splash_potion" then return false end
-            end
-            return true
-        end, 0.6)
-        Net.send({a = "inv", op = "open"})
-        task.wait(0.1)
-        for _, p in ipairs(restore) do
-            invClick(p.invSlot)
-            if waitFor(function() return Hands.inv.cursor ~= nil end, 0.8) then
-                invClick(p.slot)
-                waitFor(function() return Hands.inv.hotbar[p.slot] ~= nil end, 0.8)
-                if Hands.inv.cursor ~= nil then invClick(p.invSlot) end
-            end
-        end
-        Net.send({a = "inv", op = "close"})
-        task.wait(0.1)
-    end
-
-    Hands.select(prevSlot)
     for _, potionType in ipairs(missing) do
-        lastPotionThrow[potionType] = tick() - K.POTION_COOLDOWN + 10
+        K.potionRetry[potionType] = tick() + 10
         if tick() - (K.potionWarn[potionType] or -100) > 30 then
             K.potionWarn[potionType] = tick()
             notify("Potions", (K.POTION_NAMES[potionType] or potionType) .. " was not thrown: not found or the move failed")
@@ -2694,7 +2703,10 @@ potionFloatBtn.InputEnded:Connect(function(i)
         if not pfWd then
             task.spawn(function()
                 local list = enabledPotionTypes(false)
-                for _, potionType in ipairs(list) do lastPotionThrow[potionType] = 0 end
+                if #list == 0 then
+                    notify("Potions", "Pick a potion in the Potion tab first")
+                    return
+                end
                 throwPotions(list)
             end)
         end
@@ -2739,7 +2751,7 @@ PotionTab:Section({ Title = "Auto Throw" })
 
 PotionTab:Toggle({
     Title = "Auto Throw",
-    Desc = "Automatically throws enabled potions every 30s.",
+    Desc = "Throws an enabled potion again the moment its effect runs out.",
     Default = false,
     Callback = function(val)
         -- reset timers so it throws immediately on enable
@@ -2842,9 +2854,94 @@ local function xbowAimPoint(base, eye, filter)
     return hit and hit.pos or base
 end
 
+-- the real TNT cart entity, found the way the game's own pickCart does: a Model with a CartId attribute under
+-- World.folder.Carts, its pivot in studs, divided by Config.BLOCK for block units. Returns the middle of the cart box.
+function K.findCart(near, maxDist)
+    local folder = World.folder
+    local carts = folder and folder:FindFirstChild("Carts")
+    if not carts then return nil end
+    local best, bestD = nil, maxDist
+    for _, m in ipairs(carts:GetChildren()) do
+        if m:IsA("Model") and m:GetAttribute("CartId") then
+            local pos = m:GetPivot().Position / Config.BLOCK
+            local d = (pos - near).Magnitude
+            if d <= bestD then best, bestD = pos + Vector3.new(0, 0.35, 0), d end
+        end
+    end
+    return best
+end
+
+-- is there fire in the block cell centred on cellCenter (block units)
+function K.fireAt(cellCenter)
+    local folder = World.folder
+    local fire = folder and folder:FindFirstChild("Fire")
+    if not fire then return false end
+    for _, part in ipairs(fire:GetChildren()) do
+        if part:IsA("BasePart") and (part.Position / Config.BLOCK - cellCenter).Magnitude < 0.3 then return true end
+    end
+    return false
+end
+
+function K.rayHitsBox(origin, dir, maxT, center, half)
+    local tmin, tmax = 0, maxT
+    for _, axis in ipairs({"X", "Y", "Z"}) do
+        local o, d = origin[axis], dir[axis]
+        local lo, hi = center[axis] - half, center[axis] + half
+        if math.abs(d) < 1e-9 then
+            if o < lo or o > hi then return false end
+        else
+            local t1, t2 = (lo - o) / d, (hi - o) / d
+            if t1 > t2 then t1, t2 = t2, t1 end
+            tmin = math.max(tmin, t1)
+            tmax = math.min(tmax, t2)
+            if tmin > tmax then return false end
+        end
+    end
+    return true
+end
+
+-- aim point on the cart whose line from the eye crosses no fire cell and no solid block, the arrow cannot clip the fire
+function K.cartAimPoint(eye, center)
+    local cells = {}
+    local fire = World.folder and World.folder:FindFirstChild("Fire")
+    if fire then
+        for _, part in ipairs(fire:GetChildren()) do
+            if part:IsA("BasePart") then table.insert(cells, part.Position / Config.BLOCK) end
+        end
+    end
+    -- the cart box is 0.98 wide and 0.7 tall; center is its middle, offsets are tried from the middle outwards
+    local candidates = {center}
+    for _, off in ipairs({
+        {0, 0.3, 0}, {0.3, 0, 0}, {-0.3, 0, 0}, {0, 0, 0.3}, {0, 0, -0.3},
+        {0.3, 0.3, 0}, {-0.3, 0.3, 0}, {0, 0.3, 0.3}, {0, 0.3, -0.3},
+        {0.4, 0.2, 0.4}, {-0.4, 0.2, 0.4}, {0.4, 0.2, -0.4}, {-0.4, 0.2, -0.4},
+        {0, -0.25, 0}, {0.4, 0, 0}, {-0.4, 0, 0}, {0, 0, 0.4}, {0, 0, -0.4},
+    }) do
+        table.insert(candidates, center + Vector3.new(off[1], off[2], off[3]))
+    end
+    for _, point in ipairs(candidates) do
+        local delta = point - eye
+        local dist = delta.Magnitude
+        if dist > 1e-4 then
+            local dir = delta.Unit
+            local clear = true
+            for _, cell in ipairs(cells) do
+                if K.rayHitsBox(eye, dir, dist, cell, 0.5) then clear = false break end
+            end
+            if clear then
+                local wall = World.blockRay(eye, dir, dist, {"Solid"})
+                if not wall or wall.dist >= dist - 0.05 then return point end
+            end
+        end
+    end
+    return center
+end
+
+K.INSTA_DRAW = 0.2 -- seconds the normal bow is drawn before the release
+
 local function finishXbow(job)
     Input.setVirtual("use", false)
-    if Hands.using and Hands.using.kind == "crossbow" then pcall(Hands.stopUsing, false) end
+    if Hands.using and (Hands.using.kind == "crossbow" or Hands.using.kind == "bow") then pcall(Hands.stopUsing, false) end
     if u116_queue and Hands.inv.selected ~= job.prevSlot then u116_queue.select = job.prevSlot end
     xbowJob = nil
     task.delay(0.5, ensureCartStock)
@@ -2860,27 +2957,29 @@ local function onXbowTick(state)
     local tick = Controller.tickCount
     local step = job.steps[job.idx]
     local eye = Controller.eye()
-    if eye then
-        local filter = {"Solid", "Rails"}
-        local base = job.floor
-        if step and step.kind == "use" and step.rail then
-            filter = {"Solid"}
-        elseif step and step.kind == "use" and step.fire then
-            filter = {"Solid"}
-            base = job.fireFloor
-        end
-        local isShot = step and step.kind == "use" and not step.rail and not step.cart and not step.fire
-        local aim
-        if isShot then
-            -- the shot goes at the TNT cart itself, half a block above the rail, with no block snapping
-            aim = base + Vector3.new(0, 0.5, 0)
-        else
-            aim = xbowAimPoint(base, eye, filter)
-        end
-        local delta = aim - eye
+    local function aimAt(point)
+        local delta = point - eye
         if delta.Magnitude > 1e-4 then
             local unit = delta.Unit
             silentLook(math.atan2(-unit.X, -unit.Z), math.asin(math.clamp(unit.Y, -0.999, 0.999)))
+        end
+    end
+    if eye then
+        if job.holdAim and tick <= job.holdAim.untilTick then
+            -- the bow release is processed after this hook, so the aim stays on for one more tick
+            aimAt(job.holdAim.point)
+        elseif step and step.kind == "use" then
+            if step.rail then
+                aimAt(xbowAimPoint(job.floor, eye, {"Solid"}))
+            elseif step.fire then
+                aimAt(xbowAimPoint(job.fireFloor, eye, {"Solid"}))
+            elseif step.cart then
+                aimAt(xbowAimPoint(job.floor, eye, {"Solid", "Rails"}))
+            else
+                -- the crossbow shot: straight at the real TNT cart
+                local cart = K.findCart(job.floor, 2.5)
+                aimAt(cart and K.cartAimPoint(eye, cart) or (job.floor + Vector3.new(0, 0.35, 0)))
+            end
         end
     end
     if tick < job.nextTick then return end
@@ -2906,12 +3005,43 @@ local function onXbowTick(state)
             return
         end
     end
+    if step.kind == "use" and not step.rail and not step.cart and not step.fire then
+        -- the shot waits until the cart and the fire are really there, and goes anyway after 1.5s so it never hangs
+        local cartThere = K.findCart(job.floor, 2.5) ~= nil
+        local fireThere = job.fireFloor == nil or K.fireAt(job.fireFloor + Vector3.new(0, 0.5, 0))
+        if not (cartThere and fireThere) and (job.waited or 0) < 30 then
+            job.waited = (job.waited or 0) + 1
+            return
+        end
+    end
     if step.kind == "use" then
         if Hands.using then pcall(Hands.stopUsing, false) end
         if Hands.inv.selected ~= step.slot then u116_queue.select = step.slot end
         u116_queue.uses = (u116_queue.uses or 0) + 1
         job.idx = job.idx + 1
+        job.waited = 0
         job.nextTick = tick + K.XBOW_STEP_TICKS
+    elseif step.kind == "draw" then
+        -- insta cart: normal bow, hold use for K.INSTA_DRAW seconds, release aimed at the cart
+        if not job.drawStart then
+            if Hands.using then pcall(Hands.stopUsing, false) end
+            if Hands.inv.selected ~= step.slot then u116_queue.select = step.slot end
+            job.drawStart = os.clock()
+            job.nextTick = tick + 1
+            return
+        end
+        Input.setVirtual("use", true)
+        local cart = K.findCart(job.floor, 2.5)
+        local held = os.clock() - job.drawStart
+        if held >= K.INSTA_DRAW and (cart or held > 1.5) and eye then
+            local point = cart and K.cartAimPoint(eye, cart) or (job.floor + Vector3.new(0, 0.35, 0))
+            aimAt(point)
+            job.holdAim = {point = point, untilTick = tick + 1}
+            Input.setVirtual("use", false)
+            job.drawStart = nil
+            job.idx = job.idx + 1
+            job.nextTick = tick + 3
+        end
     else
         local held = Hands.inv.hotbar[step.slot]
         if held and held.loaded then
@@ -2969,7 +3099,7 @@ K.webBtn.TextSize = 12
 -- Pearl Catching button: one tap runs the sequence once
 K.catchGui, K.catchBtn = makeFloatBtn("CATCH", function()
     K.catchStart()
-end, -670)
+end, -670, function() return K.catchLocked end)
 K.catchGui.Enabled = false
 K.catchBtn.TextSize = 12
 
@@ -3026,11 +3156,58 @@ local function startXbowCart()
     }
 end
 
+-- insta cart: rail, cart, then a normal (flame) bow drawn for K.INSTA_DRAW seconds and released at the cart
+local function startInstaCart()
+    if xbowJob or not isAlive() then return end
+    local state = Controller.state
+    local eye = Controller.eye()
+    if not state or not eye then return end
+    local hit = World.blockRay(eye, Controller.look(), K.XBOW_REACH, {"Solid"})
+    if not hit or hit.normal.Y < 0.5 then
+        notify("Insta Cart", "Look at the floor within 4 blocks")
+        return
+    end
+    if not hotbarKindSlot("tntcart") then ensureCartStock(true) end
+    local railSlot = hotbarKindSlot("rail")
+    local cartSlot = hotbarKindSlot("tntcart")
+    local bowSlot = hotbarKindSlot("bow")
+    local missing = {}
+    if not railSlot then table.insert(missing, "rail") end
+    if not cartSlot then table.insert(missing, "TNT minecart") end
+    if not bowSlot then table.insert(missing, "bow") end
+    if #missing > 0 then
+        notify("Insta Cart", "Missing in hotbar: " .. table.concat(missing, ", "))
+        return
+    end
+    if Hands.hasItem and not Hands.hasItem("arrow") then
+        notify("Insta Cart", "No arrows for the bow")
+        return
+    end
+    lastCartSlot = cartSlot
+    xbowJob = {
+        steps = {
+            {kind = "use", slot = railSlot, rail = true},
+            {kind = "use", slot = cartSlot, cart = true},
+            {kind = "draw", slot = bowSlot},
+        },
+        idx = 1,
+        nextTick = Controller.tickCount,
+        prevSlot = Hands.inv.selected,
+        floor = hit.pos,
+        insta = true,
+    }
+end
+
 local xbowBtn
 xbowGui, xbowBtn = makeFloatBtn("XBOW CART", startXbowCart, -350, function() return xbowLocked end)
 xbowGui.Enabled = false
 xbowBtn.TextSize = 11
 xbowBtn.TextWrapped = true
+
+K.instaGui, K.instaBtn = makeFloatBtn("INSTA CART", startInstaCart, -750, function() return K.instaLocked end)
+K.instaGui.Enabled = false
+K.instaBtn.TextSize = 11
+K.instaBtn.TextWrapped = true
 
 local TT = {busy = false, last = -100}
 
@@ -3284,10 +3461,133 @@ function AUTO.catch(state)
     end
 end
 
+-- Potions, tick side: one potion per tick, select + silent aim at your own feet + use, then confirm the stack went down
+function K.potionTick(state)
+    local job = K.potionJob
+    if not job then return end
+    if not state or not isAlive() or not u116_queue or os.clock() - job.started > 5 then
+        K.potionJob = nil
+        return
+    end
+    local item = job.items[job.idx]
+    if not item then
+        if job.prev and Hands.inv.selected ~= job.prev then u116_queue.select = job.prev end
+        K.potionJob = nil
+        return
+    end
+    if AUTO.busy() then return end
+    if job.sentAt then
+        local stack = Hands.inv.hotbar[item.slot]
+        local gone = stack == nil or stack.id ~= "splash_potion" or stack.potion ~= item.type or (stack.count or 1) < item.startCount
+        if gone then
+            item.done = true
+            job.idx = job.idx + 1
+            job.sentAt = nil
+            job.tries = 0
+        elseif os.clock() - job.sentAt > 0.35 then
+            job.sentAt = nil
+            job.tries = job.tries + 1
+            if job.tries >= 3 then
+                job.idx = job.idx + 1
+                job.tries = 0
+            end
+        end
+        return
+    end
+    local stack = Hands.inv.hotbar[item.slot]
+    if not isPotion(stack, item.type) then
+        job.idx = job.idx + 1
+        return
+    end
+    item.startCount = stack.count or 1
+    if Hands.inv.selected ~= item.slot then u116_queue.select = item.slot end
+    silentLook(Controller.yaw, -math.rad(80))
+    u116_queue.uses = u116_queue.uses + 1
+    job.sentAt = os.clock()
+end
+
+-- Auto Escape Cobweb | stuck in a web: find a water bucket, park it on the hotbar if it is in the inventory, aim at your
+-- own feet and place the water in the cell with the web
+K.escapeLast = -100
+K.escapeBusy = false
+
+function K.findPhysics()
+    local function isPhysics(m)
+        return type(m) == "table" and type(rawget(m, "webAt")) == "function" and type(rawget(m, "knockbackVelocity")) == "function"
+    end
+    if getloadedmodules then
+        for _, inst in ipairs(getloadedmodules()) do
+            local ok, m = pcall(require, inst)
+            if ok and isPhysics(m) then return m end
+        end
+    end
+    for _, inst in ipairs(Shared:GetDescendants()) do
+        if inst:IsA("ModuleScript") then
+            local ok, m = pcall(require, inst)
+            if ok and isPhysics(m) then return m end
+        end
+    end
+    return nil
+end
+K.physics = K.findPhysics()
+if not K.physics then warn("[maneclient] auto escape cobweb: physics module not found, feature disabled") end
+
+function K.fetchWaterBucket()
+    if K.escapeBusy then return end
+    K.escapeBusy = true
+    task.spawn(function()
+        pcall(function()
+            local invIndex = nil
+            for k, item in pairs(Hands.inv.inventory) do
+                if type(k) == "number" and item and item.id == "water_bucket" then invIndex = k break end
+            end
+            if not invIndex then return end
+            local targets = pickParkingSlots(1, {}, Hands.inv.selected)
+            local hb = targets[1]
+            if not hb then return end
+            Net.send({a = "inv", op = "open"})
+            task.wait(0.08)
+            Net.send({a = "inv", op = "key", slot = invIndex + 10, target = hb})
+            waitFor(function()
+                local st = Hands.inv.hotbar[hb]
+                return st ~= nil and st.id == "water_bucket"
+            end, 1.0)
+            Net.send({a = "inv", op = "close"})
+        end)
+        K.escapeBusy = false
+    end)
+end
+
+function AUTO.escape(state)
+    if not Cfg.AutoEscapeWeb or not K.physics or not state or not isAlive() or not u116_queue then return end
+    if K.escapeBusy or AUTO.busy() then return end
+    local tick = Controller.tickCount
+    if tick - K.escapeLast < 10 then return end
+    local inWeb = K.physics.webAt(state.pos) or K.physics.webAt(state.pos + Vector3.new(0, 0.9, 0))
+    if not inWeb then return end
+    local slot = AUTO.slotById("water_bucket")
+    if not slot then
+        K.escapeLast = tick
+        K.fetchWaterBucket()
+        return
+    end
+    local prev = Hands.inv.selected
+    if prev ~= slot then
+        u116_queue.select = slot
+        pendingRestoreSlot = prev
+        pendingRestoreTick = tick + 1
+    end
+    silentLook(Controller.yaw, -math.rad(89))
+    u116_queue.uses = u116_queue.uses + 1
+    K.escapeLast = tick
+end
+
 table.insert(Controller.beforeTick, 6, AUTO.pearl)
 table.insert(Controller.beforeTick, 7, AUTO.gapple)
 table.insert(Controller.beforeTick, 8, AUTO.web)
-table.insert(Controller.beforeTick, AUTO.catch)
+table.insert(Controller.beforeTick, 9, AUTO.catch)
+table.insert(Controller.beforeTick, 9, K.potionTick)
+table.insert(Controller.beforeTick, 9, AUTO.escape)
 
 local AURA = {}
 
@@ -3336,9 +3636,12 @@ function AURA.tick(state)
     local critReady = state.fallDistance > 0 and not state.onGround and not state.inWater and not state.sprinting
     if not critReady then
         if Cfg.AuraAutoCrit then
-            state.fallDistance = math.max(state.fallDistance, 0.2)
+            state.fallDistance = math.max(state.fallDistance, 0.3)
             state.onGround = false
             state.sprinting = false
+            -- the attack snapshot also sends vel, a hit from the ground has no downward speed
+            local v = state.vel
+            if v and v.Y > -0.1 then state.vel = Vector3.new(v.X, -0.1, v.Z) end
         elseif Cfg.AuraCritOnly then
             return
         end
@@ -3607,7 +3910,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.potionTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
@@ -3635,6 +3938,7 @@ unloadManeClient = function()
     if K.miniGui then K.miniGui:Destroy() end
     if K.webGui then K.webGui:Destroy() end
     if K.catchGui then K.catchGui:Destroy() end
+    if K.instaGui then K.instaGui:Destroy() end
     if K.akRestore then pcall(K.akRestore) end
     pcall(function() Window:Destroy() end)
     env.ManeClientUnload = nil
