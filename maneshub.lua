@@ -325,7 +325,7 @@ local function queueMaceSmash(target)
     if maceSlot ~= origSlot then
         u116_queue.select = maceSlot
         if Cfg.MaceAutoReturnSword then
-            pendingRestoreSlot = getBestSwordSlot() or origSlot
+            pendingRestoreSlot = (K.meleeSlotFor and K.meleeSlotFor(target, eye)) or getBestSwordSlot() or origSlot
             pendingRestoreTick = Controller.tickCount + 1
         end
         if not Cfg.Mace1TickSwap and not followUp then return true end
@@ -347,6 +347,7 @@ local function queueMaceSmash(target)
     end
     lastMaceSmashTick = Controller.tickCount
     if K.playMaceSound then K.playMaceSound() end
+    if K.noteMaceHit then K.noteMaceHit(target) end
     return true
 end
 
@@ -1308,6 +1309,11 @@ local ConfigTab = Window:Tab({
     Title = "Config",
     Icon = "save",
 })
+local MusicTab = Window:Tab({
+    Title = "Music",
+    Icon = "music",
+})
+
 local MiscTab = Window:Tab({
     Title = "Misc",
     Icon = "info",
@@ -1474,6 +1480,16 @@ SettingsTab:Toggle({
     end,
 })
 
+SettingsTab:Slider({
+    Title = "Extra Reach",
+    Desc = "Added to the normal 3 block reach, capped at the game's own reach leniency. Beyond that the server tends to refuse hits.",
+    Step = 0.05,
+    Value = {Min = 0, Max = Config.REACH_LENIENCY or 1.25, Default = 0},
+    Callback = function(val)
+        K.extraReach = val
+    end,
+})
+
 SettingsTab:Dropdown({
     Title = "Weapon",
     Desc = "What Kill Aura equips when an enemy is close and you hold no weapon.",
@@ -1484,7 +1500,7 @@ SettingsTab:Dropdown({
     end,
 })
 
-SettingsTab:Section({ Title = "Mace Sound" })
+MiscTab:Section({ Title = "Mace Sound" })
 
 -- Mace sound | one "huss" per mace hit while the toggle is on. The default sound is written into the executor workspace
 -- folder Maneclient_sounds on launch. The custom box can point to a Roblox sound id, a direct mp3/ogg link or a workspace file.
@@ -1587,7 +1603,7 @@ end
 
 task.spawn(K.ensureDefaultSound)
 
-SettingsTab:Toggle({
+MiscTab:Toggle({
     Title = "Mace Sound",
     Desc = "Plays a huss on every mace hit. Uses the sound in the Maneclient_sounds folder unless a custom one is set below.",
     Default = false,
@@ -1597,14 +1613,72 @@ SettingsTab:Toggle({
     end,
 })
 
-SettingsTab:Input({
+-- every mp3/ogg inside Maneclient_sounds, so a file is picked from a list instead of typed
+function K.soundFiles()
+    local names = {}
+    if listfiles and isfolder and isfolder(K.SOUND_FOLDER) then
+        local ok, paths = pcall(listfiles, K.SOUND_FOLDER)
+        if ok then
+            for _, path in ipairs(paths) do
+                local name = tostring(path):match("([^/\\]+)$")
+                local lower = name and name:lower()
+                if lower and (lower:match("%.mp3$") or lower:match("%.ogg$")) then table.insert(names, name) end
+            end
+        end
+    end
+    table.sort(names)
+    if #names == 0 then names = {"huss.mp3"} end
+    return names
+end
+
+K.soundDropdown = MiscTab:Dropdown({
+    Title = "Sound File",
+    Desc = "Files in the Maneclient_sounds folder of your executor workspace. Drop your own mp3 or ogg there, then press Refresh.",
+    Values = K.soundFiles(),
+    Value = "huss.mp3",
+    Callback = function(name)
+        if type(name) ~= "string" then return end
+        K.maceCustom = (name == "huss.mp3") and "" or (K.SOUND_FOLDER .. "/" .. name)
+        if K.maceSoundOn then K.buildMaceSound() end
+    end,
+})
+
+MiscTab:Button({
+    Title = "Refresh Sound List",
+    Callback = function()
+        pcall(function() K.soundDropdown:Refresh(K.soundFiles()) end)
+    end,
+})
+
+MiscTab:Input({
     Title = "Custom Mace Sound",
-    Desc = "Optional. A Roblox sound id, a direct mp3 link, or a workspace file name. Empty keeps the default huss.",
+    Desc = "Optional. A Roblox sound id or a direct mp3 link. Empty keeps the file chosen above.",
     Placeholder = "empty = default huss",
     Value = "",
     Callback = function(text)
         K.maceCustom = tostring(text or "")
         if K.maceSoundOn then K.buildMaceSound() end
+    end,
+})
+
+SettingsTab:Section({ Title = "Hitbox Expander" })
+
+SettingsTab:Toggle({
+    Title = "Hitbox Expander",
+    Desc = "Enlarges enemy hitboxes for your own taps. A swing that just misses is silent-aimed onto the player so it still hits. Separate from Kill Aura.",
+    Default = false,
+    Callback = function(val)
+        K.hitboxOn = val
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Hitbox Size",
+    Desc = "How many blocks bigger the hitbox is on every side.",
+    Step = 0.05,
+    Value = {Min = 0.1, Max = 1.5, Default = 0.5},
+    Callback = function(val)
+        K.hitboxSize = val
     end,
 })
 
@@ -3807,10 +3881,11 @@ local AURA = {}
 
 function AURA.pick(eye)
     local best, bestScore = nil, nil
+    local reach = K.weaponReach(Hands.held())
     for _, t in ipairs(World.targets()) do
         local aimDir = getBestAimPointAndAngles(eye, t)
         local hitDist = World.rayBox(eye, aimDir, t.feet, t.height, 0, t.width)
-        if hitDist and hitDist <= Config.REACH then
+        if hitDist and hitDist <= reach then
             local wall = World.blockRay(eye, aimDir, hitDist, {"Solid"})
             if not wall or wall.dist >= hitDist then
                 local hp = t.model and t.model:GetAttribute("Health")
@@ -3831,8 +3906,86 @@ function K.slotForId(id)
     return nil
 end
 
+-- reach: Config.REACH is the base, the game's own REACH_LENIENCY is the most the server forgives, a spear reaches def.maxReach.
+K.extraReach = 0
+
+function K.maceMode()
+    return Cfg.AutoMace or elytraTargetId ~= nil
+end
+
+function K.spearSlot()
+    local bestSlot, bestReach = nil, 0
+    for i = 1, 9 do
+        local st = Hands.inv.hotbar[i]
+        local def = st and Items.def(st)
+        if def and def.kind == "spear" and (def.maxReach or 0) >= bestReach then
+            bestSlot, bestReach = i, def.maxReach or 0
+        end
+    end
+    return bestSlot, bestReach
+end
+
+function K.weaponReach(held)
+    local def = held and Items.def(held)
+    if def and def.kind == "spear" and def.maxReach then return def.maxReach end
+    return Config.REACH + K.extraReach
+end
+
+-- in mace modes a target past normal reach is hit with the spear (it reaches further) before the mace swap
+function K.meleeSlotFor(target, eye)
+    local spearSlot = K.spearSlot()
+    if spearSlot and K.maceMode() and target and eye then
+        local center = target.feet + Vector3.new(0, (target.height or 1.8) * 0.5, 0)
+        if (center - eye).Magnitude > Config.REACH + K.extraReach then return spearSlot end
+    end
+    return nil
+end
+
+-- Hitbox Expander | separate from Kill Aura, it only acts on your own taps. When your look misses every real hitbox but
+-- crosses an enlarged one inside reach, the swing is silent-aimed at that player's real body so the hit lands on them.
+K.hitboxOn = false
+K.hitboxSize = 0.5
+
+function K.hitboxAssist(state)
+    if not K.hitboxOn or not u116_queue or (u116_queue.attacks or 0) <= 0 or not isAlive() then return end
+    local eye = Controller.eye()
+    if not eye then return end
+    local held = Hands.held()
+    local def = held and Items.def(held)
+    local reach = (def and def.kind == "spear" and def.maxReach) or Config.REACH
+    local look = Controller.look()
+    local targets = World.targets()
+    for _, t in ipairs(targets) do
+        local d = World.rayBox(eye, look, t.feet, t.height, 0, t.width)
+        if d and d <= reach then return end
+    end
+    local best, bestDist = nil, nil
+    for _, t in ipairs(targets) do
+        local d = World.rayBox(eye, look, t.feet, t.height, K.hitboxSize, t.width)
+        if d then
+            local aimDir = getBestAimPointAndAngles(eye, t)
+            local realDist = World.rayBox(eye, aimDir, t.feet, t.height, 0, t.width)
+            if realDist and realDist <= reach then
+                local wall = World.blockRay(eye, aimDir, realDist, {"Solid"})
+                if (not wall or wall.dist >= realDist) and (not bestDist or d < bestDist) then
+                    best, bestDist = t, d
+                end
+            end
+        end
+    end
+    if not best then return end
+    local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, best)
+    silentLook(aimYaw, aimPitch)
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = Controller.look(), target = best})
+    end
+end
+
 function AURA.enemyClose()
-    return getClosestTarget(Config.REACH, 360) ~= nil
+    local spearSlot, spearReach = K.spearSlot()
+    local reach = (K.maceMode() and spearSlot) and spearReach or (Config.REACH + K.extraReach)
+    return getClosestTarget(reach, 360)
 end
 
 function AURA.tick(state)
@@ -3846,8 +3999,9 @@ function AURA.tick(state)
     local def = held and Items.def(held)
     local weapon = def and (def.kind == "sword" or def.kind == "axe" or def.kind == "spear" or def.kind == "mace" or def.kind == "trident")
     if not weapon then
-        if AURA.enemyClose() then
-            local sw = K.slotForId(Cfg.AuraWeapon) or getBestSwordSlot()
+        local near = AURA.enemyClose()
+        if near then
+            local sw = K.meleeSlotFor(near, eye) or K.slotForId(Cfg.AuraWeapon) or getBestSwordSlot()
             if sw and Hands.inv.selected ~= sw then u116_queue.select = sw end
         end
         return
@@ -3879,6 +4033,7 @@ function AURA.tick(state)
 end
 
 table.insert(Controller.beforeTick, 9, AURA.tick)
+table.insert(Controller.beforeTick, 1, K.hitboxAssist)
 
 function MINI.stackAt(n)
     if n <= 9 then return Hands.inv.hotbar[n] end
@@ -4133,7 +4288,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.potionTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.hitboxAssist or list[i] == K.potionTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
@@ -4162,12 +4317,239 @@ unloadManeClient = function()
     if K.webGui then K.webGui:Destroy() end
     if K.catchGui then K.catchGui:Destroy() end
     if K.maceSound then K.maceSound:Destroy() end
+    if K.music then K.music:Destroy() end
     if K.instaGui then K.instaGui:Destroy() end
     if K.akRestore then pcall(K.akRestore) end
     pcall(function() Window:Destroy() end)
     env.ManeClientUnload = nil
 end
 env.ManeClientUnload = unloadManeClient
+
+-- Impact frames | when a mace hit takes 10 or more health off the target, the star flashes on screen for 0.2s
+K.IMPACT_FOLDER = "Maneclient_images"
+K.IMPACT_FILE = "Maneclient_images/impact_star.png"
+K.IMPACT_B64 = "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAMAAABrrFhUAAAAhFBMVEX///8AAAD39/e/v79kZGRAQEDk5OQbGxs4ODi4uLgICAiXl5dqamr29vabm5vHx8cSEhJHR0eRkZHo6OiNjY1vb28lJSVnZ2fh4eEXFxfb29t2dnYRERHu7u42NjYhISErKytbW1tKSkqCgoLOzs6urq6lpaVQUFAvLy/U1NR9fX1XV1eSsRWdAAAJhUlEQVR4nO2d63qiMBCGGwE5qChHkYOACmp7//e3OYGguOo+28Yyef/s1lqd+QiTZDIJHx8SiUjMvWgLBGOXoi0QTK2KtkAw9Vq0BYLZawvRJoiltDzRJohFTaELsAIuwFcaiTZBKJ6OatE2CGW6QrZoG4QCXgBvA/wWOFgI9mzIRciZiDZCJEQA0GNhKYAUAO1Ax4BPhLaZaCNEYiCElqKNEIkUQAogBZACHEQbIZBsiwUwRVshkAT7j06As4JrIkAOOCs4JwKEU9FmiEMKAF2AgAhQwA2CtBdEKdx+cJoSAdBMtB3C8FZUALgrA1IA6ALELAa4ou0Qxoz6Dzgt6jMBNCmAaENEIQWQAkgBYAvgMgHgVggkTIAT1NXBicYEsKCuDEgBpABSANgCfDhcAKirg1HIBABbLGpy/xHUfUNKI8BctCWCAC/AshEgEG2JIOpGgC+gs6F1I0AItEJACiAFgC2A1wwEkVWJtkUI0aoRAOjq4HQDXADwLaAdB+GRkGhbhOBfBNBE2yIE8AKUxPUN7Qv1WLQxAljQjGBJI4GliLZGAOAFONACodKmQQDiDmqWD+ICQMwJsQqpZGmRf3YA98+qVIA6owNigJsm+LKQzQRI4S0OTfWuAADXRpS0J0Ai2p4fh5fH2NkK6GA4YLkgZWLQ/4DbNsI2iyA9Y/uGkAVt28g5bQRg3SG4sSDPhlwEgJYTKa8F2MAaCnkFd9trpEBvlxr/1upFxeKpoEmbGHq3JeKJ8p3zk/Litcm1AJUV4uPgngCgRsNtRrwrAKAzppsCQZoIaQUAVC3X+kyGP4d2gQhOsdi8cZmeILNtfsihlM0rq54ARvvTp2jLfog2AlwLACQKVFZfgO3lRxAdQdZxmF5yp/MzhEnxJQLikTAZbXYWSVEx/inRvuMu2pFXZt1XjLH3BIrVddchL/UEGHt2VNHRAwHGnRoy+/6zW8BGVwqMt3J4v7r2lby6TK9e3Y10Yhx/oWtodVicX79cvF126D8wqW/85KeHnDc3r1vB6JYJKu3WfV4i650GfpXvx3TCWFY5Az4itGGdfjn4y9AfiwTLfTjoYXt8zOzOr1eq+evrJuJqr12H/ssdwEujFsbddxRBff61Y8NDvT5urHu+YY7NO+u/vAmlxnqv/C4R4nhpf263t8F9uAHgGDEUIXtvPZ1U24zP7z1EmkwWiqkkapnrd1t9h02ns48eKUBVyHVHVWvFjCaTt1Iixlfcde3yZJws629Nvku67mV/Mr948g+RZYXGVvNnrhnFwuLDAnNWlGWlquoxz/NnrnjHhdTwb5Jf0/qoP6se/5g81w1VLf0ltiTDFn2721EcRwfXnc0CQ9M0/bGJNyaHoa4FibkctvW89OdlnoePgsfQJ2OLjONsRttFHP+vO2TCr7SiJCWWOnz5WqPUohRYMM2vzSiKH12nKIoOdX0kDrE/Tl9rFwgbSWJFWVZNy3i1aXhRNI1nLuaIzXZeuR56rhM2x2BOsZdEPcX8t5E9+2PFTOhnBSr7cD1/RRHSVrU99sZfYr/uJNywRhNvhq8xoyAuPPpgenVS+vGasZvZlDqaUr4pseexT5+a7OtqlX29llNbHllsEf2+1szHMoknTdM4fzr4Og9NSK7Ri6IId58JZkavzpuUd8YmMaZKKEaIrXyoBu6FsdeaSrri/eM3c9ZVVdXvvnah1NjKZ4YVlC1uBJmZBEFSPnNjkW4+J8ppKgkR/izyGGJ8XUzpl2eVT6z5ZPfDCj03GNGw14HdyT0tcffG+HKcnfZcoElXhFRX52tCUJmMbwkCeJzJ2Kvs27bs65/smE47x3H2NvPRrR70lJMlYT/HbcMgkfe572gJNYMS0M4ER2ASu15xNsPvZz2RO/P5h21f7A9X2O4QexAEJnHmn5vpgjSzGrcP/4ibxvbxFw9gbTBl4OPLd37gOX5LPZ8Xq83mxSEHRycXOsHX2D1n+Pb4V68HwXOQSYa1xPNcLKuWhy+P2fDdqeNxvD2ogle55bZ4fjrRfmgY5gW2aL0/YONibOTPpFFwy8jOuDve43ZxN6Nxh9XRvjZSWT89HeLkO0eb2/ZMyYSFYcaCtouDr87VIryX/bph2ysKOzzVCxH0MDzO1UCh1/rtMmbTaFrZ7s55Kl516kGUJ6KsFTpaUtvn7xpn/kdwizhU87nxKEK0bSAaWDLo+V6Ua/cQv1ca5DHZod5rf5u5GE0L9u+/B62269r8xQny2Azu95y8CUzvNoC8rA9vd5+/TGYe79ziW9am78xGLM0dzSppnAxKwJ88f7toSjiOq14oToZCIl0djoa6zpG5Tzjsbt1kq8O3rSMc5akqE/+mR2D1ATcCfD2YMPxaquu8E90lolzpkn7+sv7+BaKrScNQkVQ6xvKQlqs1sAEBxu0/VkB/IMAow1+Xbqn0QJmcKtq+78ftuEufO/7ZbRLjjX8Xjhd/rf5+AbQZa//Xo1sYebVfAMiWkbIvwKUFbH7xtPcVOoP/vgCj7wEaLmEPT3kW7fDwBCECUi5RIOmOhIFEAEIbBbo7RyHtnm7Ple/uHX63/fPfSVYMCDDySUCf5PYWgHWQzoGHwdOi7RJGvVfohoz3fZ0zRMaXBPwrfPvk5RSZENQd0D5h5iIAgHlwj3hzJQC0B5CzM2UvAsB73BYP/tWiaLoDYPBMYHOeoCPanh+Hn53SnCjpi7bnx/HyngCQTlHisNQgP1YXRjKwz7wbA0IgybAubK/cnI2IoB2nSAB/tjhbFecCQBsHEtiJamoNcxz40QyGv1ywArBugJVGQ5sLMzqrpPAO1iaAf8xOp1IAzlGKXTzoD1uTT5tLgQtwOVgwBZYSb2hPFiwAzgUJ0B+62iTE4QoQtLcAyJFwuzoEb1WooVsmAZJWAIj5IIIUALoATZUEiPOkB+G7J4CcqX5L86AJmBnBDymAFAC8AB98L2kKNQg228YNcOUxDXxlAMROqUH4yoAmBRBtiCikAFIAKQAVAGw3yM8UL8G2gGkKeGGM4K2kAFIA0AKAjwELOh/egE0H8NVBqCuDBFohALFSvEEKAF0AWiKhAy2PINDz5Xa/6yFC/xdygArYnDCBCAB4GCAFkAKAF2ALXQAHcHkExYecEiW4kFcGCUQA8C0AtAA+dAFshI6gY0CcsgPWweJtAOeECdMVcAGiFOTRAReyENY5ireoKeBVAQJ4AUopAHABZkfRFgimhrpnsAG8ADbEQ7S6LAGeoyeRSCQSiUQikbwDfwDrQpOuPquotAAAAABJRU5ErkJggg=="
+K.impactOn = false
+K.impactWatch = nil
+K.impactBusy = false
+
+function K.ensureImpactImage()
+    if not (makefolder and isfolder and isfile and writefile) then return nil end
+    pcall(function()
+        if not isfolder(K.IMPACT_FOLDER) then makefolder(K.IMPACT_FOLDER) end
+    end)
+    if not isfile(K.IMPACT_FILE) then
+        pcall(function() writefile(K.IMPACT_FILE, K.b64decode(K.IMPACT_B64)) end)
+    end
+    return isfile(K.IMPACT_FILE) and K.IMPACT_FILE or nil
+end
+
+function K.noteMaceHit(target)
+    if not K.impactOn or not target or not target.model then return end
+    local hp = target.model:GetAttribute("Health")
+    if type(hp) ~= "number" then return end
+    K.impactWatch = {model = target.model, hp = hp, at = os.clock()}
+end
+
+function K.showImpact()
+    if K.impactBusy then return end
+    K.impactBusy = true
+    task.spawn(function()
+        pcall(function()
+            local path = K.ensureImpactImage()
+            local gui = Instance.new("ScreenGui")
+            gui.Name = "ManeImpact"
+            gui.IgnoreGuiInset = true
+            gui.ResetOnSpawn = false
+            gui.DisplayOrder = 999
+            gui.Parent = LP:WaitForChild("PlayerGui")
+            local flash = Instance.new("Frame")
+            flash.Size = UDim2.fromScale(1, 1)
+            flash.BackgroundColor3 = Color3.new(0, 0, 0)
+            flash.BackgroundTransparency = 0.45
+            flash.BorderSizePixel = 0
+            flash.Parent = gui
+            local star = Instance.new("ImageLabel")
+            star.AnchorPoint = Vector2.new(0.5, 0.5)
+            star.Position = UDim2.fromScale(0.5, 0.5)
+            star.SizeConstraint = Enum.SizeConstraint.RelativeYY
+            star.Size = UDim2.fromScale(0.45, 0.45)
+            star.BackgroundTransparency = 1
+            star.ImageColor3 = Color3.new(1, 1, 1)
+            if path and getcustomasset then star.Image = getcustomasset(path) end
+            star.Parent = gui
+            local info = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+            local TweenService = game:GetService("TweenService")
+            TweenService:Create(star, info, {Size = UDim2.fromScale(1.1, 1.1), Rotation = 25, ImageTransparency = 1}):Play()
+            TweenService:Create(flash, info, {BackgroundTransparency = 1}):Play()
+            task.wait(0.22)
+            gui:Destroy()
+        end)
+        K.impactBusy = false
+    end)
+end
+
+track(RunService.Heartbeat:Connect(function()
+    local watch = K.impactWatch
+    if not watch then return end
+    if os.clock() - watch.at > 0.8 then
+        K.impactWatch = nil
+        return
+    end
+    local now = watch.model.Parent and watch.model:GetAttribute("Health") or nil
+    if type(now) == "number" then
+        if watch.hp - now >= 10 then
+            K.impactWatch = nil
+            K.showImpact()
+        end
+    elseif not watch.model.Parent and watch.hp >= 10 then
+        K.impactWatch = nil
+        K.showImpact()
+    end
+end))
+
+VisualTab:Toggle({
+    Title = "Impact Frames",
+    Desc = "A mace hit that takes 10 or more health flashes a star on screen for 0.2s.",
+    Default = false,
+    Callback = function(val)
+        K.impactOn = val
+        if val then task.spawn(K.ensureImpactImage) else K.impactWatch = nil end
+    end,
+})
+
+-- Music | drop mp3 or ogg files into the manemusic folder of your executor workspace, pick one, play it, loop it
+K.MUSIC_FOLDER = "manemusic"
+K.music = nil
+K.musicLoop = false
+K.musicVolume = 0.5
+K.musicChoice = nil
+
+if makefolder and isfolder then
+    pcall(function()
+        if not isfolder(K.MUSIC_FOLDER) then makefolder(K.MUSIC_FOLDER) end
+    end)
+end
+
+function K.musicFiles()
+    local names = {}
+    if listfiles and isfolder and isfolder(K.MUSIC_FOLDER) then
+        local ok, paths = pcall(listfiles, K.MUSIC_FOLDER)
+        if ok then
+            for _, path in ipairs(paths) do
+                local name = tostring(path):match("([^/\\]+)$")
+                local lower = name and name:lower()
+                if lower and (lower:match("%.mp3$") or lower:match("%.ogg$") or lower:match("%.mp4$")
+                    or lower:match("%.wav$") or lower:match("%.m4a$")) then
+                    table.insert(names, name)
+                end
+            end
+        end
+    end
+    table.sort(names)
+    if #names == 0 then names = {"(no files in manemusic)"} end
+    return names
+end
+
+function K.stopMusic()
+    if K.music then
+        K.music:Destroy()
+        K.music = nil
+    end
+end
+
+function K.playMusic()
+    local name = K.musicChoice
+    if not name or name:sub(1, 1) == "(" then
+        notify("Music", "Put an mp3 or ogg file in the manemusic folder, then press Refresh")
+        return
+    end
+    if not (getcustomasset and isfile) then
+        notify("Music", "This executor cannot load custom files")
+        return
+    end
+    local path = K.MUSIC_FOLDER .. "/" .. name
+    if not isfile(path) then
+        notify("Music", "File not found: " .. name)
+        return
+    end
+    K.stopMusic()
+    task.spawn(function()
+        local snd = Instance.new("Sound")
+        snd.Name = "ManeMusic"
+        snd.SoundId = getcustomasset(path)
+        snd.Volume = K.musicVolume
+        snd.Looped = K.musicLoop
+        snd.Parent = game:GetService("SoundService")
+        K.music = snd
+        local waited = 0
+        while not snd.IsLoaded and waited < 4 and K.music == snd do
+            task.wait(0.1)
+            waited = waited + 0.1
+        end
+        if K.music ~= snd then return end
+        if not snd.IsLoaded then
+            notify("Music", "Roblox could not play " .. name .. ". It plays mp3 and ogg, convert mp4 to mp3")
+            K.stopMusic()
+            return
+        end
+        snd:Play()
+    end)
+end
+
+MusicTab:Paragraph({
+    Title = "manemusic",
+    Desc = "Put mp3 or ogg files in the manemusic folder of your executor workspace. Roblox cannot play mp4, so convert it to mp3 first.",
+})
+
+K.musicDropdown = MusicTab:Dropdown({
+    Title = "Track",
+    Desc = "Files found in the manemusic folder.",
+    Values = K.musicFiles(),
+    Value = K.musicFiles()[1],
+    Callback = function(name)
+        if type(name) == "string" then K.musicChoice = name end
+    end,
+})
+K.musicChoice = K.musicFiles()[1]
+
+MusicTab:Button({
+    Title = "Play",
+    Callback = function() K.playMusic() end,
+})
+
+MusicTab:Button({
+    Title = "Stop",
+    Callback = function() K.stopMusic() end,
+})
+
+MusicTab:Toggle({
+    Title = "Loop",
+    Desc = "Plays the song again when it ends.",
+    Default = false,
+    Callback = function(val)
+        K.musicLoop = val
+        if K.music then K.music.Looped = val end
+    end,
+})
+
+MusicTab:Slider({
+    Title = "Volume",
+    Step = 1,
+    Value = {Min = 0, Max = 100, Default = 50},
+    Callback = function(val)
+        K.musicVolume = val / 100
+        if K.music then K.music.Volume = K.musicVolume end
+    end,
+})
+
+MusicTab:Button({
+    Title = "Refresh List",
+    Callback = function()
+        pcall(function() K.musicDropdown:Refresh(K.musicFiles()) end)
+    end,
+})
+
 
 -- Autosave | always on, no toggle: every switch, slider, dropdown and input by tab and title, the potion picks and
 -- the position of every floating button go to ManeClient/autosave.json and come back on the next launch
