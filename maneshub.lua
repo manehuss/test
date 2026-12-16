@@ -346,6 +346,7 @@ local function queueMaceSmash(target)
         table.insert(u224_targets, {look = Controller.look(), target = target})
     end
     lastMaceSmashTick = Controller.tickCount
+    if K.playMaceSound then K.playMaceSound() end
     return true
 end
 
@@ -1480,6 +1481,130 @@ SettingsTab:Dropdown({
     Value = "netherite_sword",
     Callback = function(val)
         Cfg.AuraWeapon = val
+    end,
+})
+
+SettingsTab:Section({ Title = "Mace Sound" })
+
+-- Mace sound | one "huss" per mace hit while the toggle is on. The default sound is written into the executor workspace
+-- folder Maneclient_sounds on launch. The custom box can point to a Roblox sound id, a direct mp3/ogg link or a workspace file.
+K.SOUND_FOLDER = "Maneclient_sounds"
+K.SOUND_DEFAULT = "Maneclient_sounds/huss.mp3"
+K.maceSoundOn = false
+K.maceCustom = ""
+K.maceSound = nil
+K.HUSS_B64 = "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gYwwLQREIUNGZk4IZwCCyqacAjx8Z+GGBhRc5xwqOAgRJhU0sKNKASQTAw6AC8KDhgBghSWVGQIsmYKCO0Chcx1CM+awaOGRIYKPhplMZNRZNMABjHQcxUlFQNi6sAjBS0zXhYfM+bDRS0xcUMUFTHxoEpxgIqYaHGQiZggycAlmsABMGqqgQdMgExYEMIJTDhAzUiKEQsA5kzEZaXhgwZmMGMBgoLlgUMCCRQxERWY6ZFrFgDNCAwMnIVEwUICw2YcKGKB5dpCQYECuyGAJQ8GBkARNjUuAgM1JSMbJTQSRYxihMCRoxsIM3WTOjwyleEY8EGhkIGZkRGljgXBQMeL/++JkqQAP4YvOpnNgAAAADSDAAAAo8b7/Wc6AAAAANIMAAAD9YmIAJHgyEsMxOk9DEwB1DBBMIETIUMwMJFrg08iLamDl5liKZ3bGwDKPZIDm3ihjZYBk4VDTARAUITLygxsaMQMjIyASPgAkmYA4XRjCgcyEqNCQgSDCEBZS7VUQDJi5gZKMEw2YGGF3jH0Isqoss9p6eCUYGGbMCf///////////////gwZIgNTOz///////////////+kkzq/qrWxpbV6zfpLFukqV6gAAAECEAAAAAAAABw72ngCvlv/NGqgzGmNZf5gMnmVY9vX+ZgpUYmjvlv/NB8KNXZKNVST1rf/5kgEiERhMB5jacn////+ZnuYb6lkcMdib7XyZwMF//vX//+YaJqZLHaYZDsYSI6Y5GyPJBvet71///+GC0YICuZACmYgl4YhCaYnkAYzKn+//f/////5ggPJmYNZn2+hoazhjia5hu5hjyXhguLJiynH/+W9Zb1/////+ZDmkYTjCYkpcZAm0YwhiYMmMZDmQKkqYLpAYbjoLFNlvWW9Zb1////////5g8D5hIDZiiLBkQqpkMZ5gUPBiEnZh4QJisBxjiSRiqUxjmBZj0T5kIbZigKH///r///////////////8RlOYNCCGB4TAPAxbUwBCYEgAFAHMAw4MCQWIQHBIaGBYQFkyUGjAUGhoE2OVMQU1FMy4xMDBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV"
+
+function K.b64decode(data)
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local lookup = {}
+    for i = 1, #alphabet do lookup[alphabet:sub(i, i)] = i - 1 end
+    local out, buffer, bits = {}, 0, 0
+    for i = 1, #data do
+        local v = lookup[data:sub(i, i)]
+        if v then
+            buffer = buffer * 64 + v
+            bits = bits + 6
+            if bits >= 8 then
+                bits = bits - 8
+                out[#out + 1] = string.char(math.floor(buffer / 2 ^ bits) % 256)
+                buffer = buffer % 2 ^ bits
+            end
+        end
+    end
+    return table.concat(out)
+end
+
+-- creates Maneclient_sounds and the default sound inside it, returns the file path or nil when the executor cannot
+function K.ensureDefaultSound()
+    if not (makefolder and isfolder and isfile and writefile) then return nil end
+    pcall(function()
+        if not isfolder(K.SOUND_FOLDER) then makefolder(K.SOUND_FOLDER) end
+    end)
+    if not isfile(K.SOUND_DEFAULT) then
+        local ok = pcall(function() writefile(K.SOUND_DEFAULT, K.b64decode(K.HUSS_B64)) end)
+        if not ok then return nil end
+    end
+    return isfile(K.SOUND_DEFAULT) and K.SOUND_DEFAULT or nil
+end
+
+function K.resolveSoundId(source)
+    source = tostring(source or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if source == "" then
+        local path = K.ensureDefaultSound()
+        if path and getcustomasset then return getcustomasset(path) end
+        return nil
+    end
+    if source:match("^%d+$") then return "rbxassetid://" .. source end
+    if source:find("^rbxassetid://") or source:find("^rbxasset://") then return source end
+    if not (getcustomasset and isfile and writefile) then return nil end
+    if source:find("^https?://") then
+        local ext = source:lower():match("%.(mp3)") or source:lower():match("%.(ogg)") or "mp3"
+        K.ensureDefaultSound()
+        local path = K.SOUND_FOLDER .. "/custom." .. ext
+        local ok = pcall(function() writefile(path, game:HttpGet(source)) end)
+        if ok and isfile(path) then return getcustomasset(path) end
+        return nil
+    end
+    if isfile(source) then return getcustomasset(source) end
+    return nil
+end
+
+function K.dropMaceSound()
+    if K.maceSound then
+        K.maceSound:Destroy()
+        K.maceSound = nil
+    end
+end
+
+function K.buildMaceSound()
+    K.dropMaceSound()
+    task.spawn(function()
+        local id = K.resolveSoundId(K.maceCustom)
+        if not id then
+            notify("Mace Sound", "Could not load the sound, this executor may not support custom files")
+            return
+        end
+        if not K.maceSoundOn then return end
+        local snd = Instance.new("Sound")
+        snd.Name = "ManeMaceSound"
+        snd.SoundId = id
+        snd.Volume = 1
+        snd.Parent = game:GetService("SoundService")
+        K.maceSound = snd
+    end)
+end
+
+function K.playMaceSound()
+    local snd = K.maceSound
+    if K.maceSoundOn and snd then
+        pcall(function()
+            snd.TimePosition = 0
+            snd:Play()
+        end)
+    end
+end
+
+task.spawn(K.ensureDefaultSound)
+
+SettingsTab:Toggle({
+    Title = "Mace Sound",
+    Desc = "Plays a huss on every mace hit. Uses the sound in the Maneclient_sounds folder unless a custom one is set below.",
+    Default = false,
+    Callback = function(val)
+        K.maceSoundOn = val
+        if val then K.buildMaceSound() else K.dropMaceSound() end
+    end,
+})
+
+SettingsTab:Input({
+    Title = "Custom Mace Sound",
+    Desc = "Optional. A Roblox sound id, a direct mp3 link, or a workspace file name. Empty keeps the default huss.",
+    Placeholder = "empty = default huss",
+    Value = "",
+    Callback = function(text)
+        K.maceCustom = tostring(text or "")
+        if K.maceSoundOn then K.buildMaceSound() end
     end,
 })
 
@@ -3073,15 +3198,6 @@ local function onXbowTick(state)
             return
         end
     end
-    if step.kind == "use" and not step.rail and not step.cart and not step.fire then
-        -- the shot waits until the cart and the fire are really there, and goes anyway after 1.5s so it never hangs
-        local cartThere = K.findCart(job.floor, 2.5) ~= nil
-        local fireThere = job.fireFloor == nil or K.fireAt(job.fireFloor + Vector3.new(0, 0.5, 0))
-        if not (cartThere and fireThere) and (job.waited or 0) < 30 then
-            job.waited = (job.waited or 0) + 1
-            return
-        end
-    end
     if step.kind == "use" then
         if Hands.using then pcall(Hands.stopUsing, false) end
         if Hands.inv.selected ~= step.slot then u116_queue.select = step.slot end
@@ -4045,6 +4161,7 @@ unloadManeClient = function()
     if K.miniGui then K.miniGui:Destroy() end
     if K.webGui then K.webGui:Destroy() end
     if K.catchGui then K.catchGui:Destroy() end
+    if K.maceSound then K.maceSound:Destroy() end
     if K.instaGui then K.instaGui:Destroy() end
     if K.akRestore then pcall(K.akRestore) end
     pcall(function() Window:Destroy() end)
