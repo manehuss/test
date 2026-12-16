@@ -77,6 +77,7 @@ local Cfg = {
     AutoTotem           = false,
     AutoCobweb          = false,
     AutoEscapeWeb       = false,
+    AuraWeapon          = "netherite_sword",
     AntiKB              = false,
     XbowAntiKB          = true,
     SmartGapple         = false,
@@ -1169,6 +1170,46 @@ local Window = WindUI:CreateWindow({
     Size = UDim2.fromOffset(580, 460),
 })
 
+-- Autosave registry: tabs made from here on record every Toggle, Slider, Dropdown and Input under "tab/kind/title"
+-- (a repeated title gets #2, #3), so the settings can be saved and put back on the next launch
+K.ui = {}
+K.uiCount = {}
+K.floatReg = K.floatReg or {}
+K.autosaveDirty = false
+do
+    local originalTab = Window.Tab
+    Window.Tab = function(self, opts)
+        local tab = originalTab(self, opts)
+        local tabName = type(opts) == "table" and opts.Title or "Tab"
+        for _, method in ipairs({"Toggle", "Slider", "Dropdown", "Input"}) do
+            local originalElement = tab[method]
+            if type(originalElement) == "function" then
+                tab[method] = function(tabSelf, o)
+                    local entry = {kind = method}
+                    if type(o) == "table" and o.Title then
+                        local base = tabName .. "/" .. method .. "/" .. o.Title
+                        K.uiCount[base] = (K.uiCount[base] or 0) + 1
+                        K.ui[K.uiCount[base] > 1 and (base .. "#" .. K.uiCount[base]) or base] = entry
+                        entry.cb = o.Callback
+                        if method == "Slider" then entry.value = o.Value and o.Value.Default
+                        elseif method == "Toggle" then entry.value = o.Default
+                        else entry.value = o.Value end
+                        o.Callback = function(v)
+                            if type(v) ~= "table" then entry.value = v end
+                            K.autosaveDirty = true
+                            if entry.cb then return entry.cb(v) end
+                        end
+                    end
+                    local el = originalElement(tabSelf, o)
+                    entry.el = el
+                    return el
+                end
+            end
+        end
+        return tab
+    end
+end
+
 local function notify(title, content)
     pcall(function()
         WindUI:Notify({Title = title, Content = content, Duration = 3, Icon = "info"})
@@ -1314,9 +1355,12 @@ local function makeFloatBtn(text, callback, xOffset, lockFn)
     btn.InputEnded:Connect(function(i)
         if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
             drag = false
+            if wasDragged then K.autosaveDirty = true end
             if not wasDragged then task.spawn(callback) end
         end
     end)
+    K.floatReg = K.floatReg or {}
+    K.floatReg[text] = {gui = gui, btn = btn}
     return gui, btn
 end
 
@@ -1426,6 +1470,16 @@ SettingsTab:Toggle({
     Default = false,
     Callback = function(val)
         Cfg.AuraAutoCrit = val
+    end,
+})
+
+SettingsTab:Dropdown({
+    Title = "Weapon",
+    Desc = "What Kill Aura equips when an enemy is close and you hold no weapon.",
+    Values = {"netherite_sword", "netherite_axe"},
+    Value = "netherite_sword",
+    Callback = function(val)
+        Cfg.AuraWeapon = val
     end,
 })
 
@@ -1576,7 +1630,7 @@ MainTab:Toggle({
 
 MainTab:Toggle({
     Title = "Auto Escape Cobweb",
-    Desc = "Stuck in a cobweb: takes a water bucket from your inventory to the hotbar if needed, then places the water at your feet.",
+    Desc = "Stuck in a cobweb: throws an ender pearl to a nearby spot with no cobweb. Takes a pearl from your inventory to the hotbar if needed.",
     Default = false,
     Callback = function(val)
         Cfg.AutoEscapeWeb = val
@@ -2498,21 +2552,35 @@ K.POTION_ORDER = {"swiftness", "strength", "fire_resistance"}
 K.POTION_NAMES = {swiftness = "Speed", strength = "Strength", fire_resistance = "Fire Resistance"}
 K.potionWarn = {}
 
--- the Effects attribute on your character lists the active effects by name, the string the game's own effect HUD reads
+-- the Effects attribute sits on the Player (not the character), the game's StatusEffects.decode turns it into
+-- {name = {ticks = ...}}, exactly what its own effect HUD reads
 K.POTION_EFFECT = {swiftness = {"speed", "swiftness"}, strength = {"strength"}, fire_resistance = {"fire_resistance"}}
 K.potionRetry = {}
+do
+    local ok, m = pcall(resolveModule, Shared, "Systems.StatusEffects")
+    if ok and type(m) == "table" and type(m.decode) == "function" then K.statusEffects = m end
+end
 
 local function potionEffectActive(potionType)
-    local char = LP.Character
-    local raw = char and char:GetAttribute("Effects")
-    if type(raw) ~= "string" then return false end
-    for _, name in ipairs(K.POTION_EFFECT[potionType] or {potionType}) do
+    local raw = LP:GetAttribute("Effects")
+    if type(raw) ~= "string" or raw == "" then return false end
+    local names = K.POTION_EFFECT[potionType] or {potionType}
+    if K.statusEffects then
+        local ok, fx = pcall(K.statusEffects.decode, raw)
+        if ok and type(fx) == "table" then
+            for _, name in ipairs(names) do
+                local e = fx[name]
+                if e and (type(e) ~= "table" or (e.ticks or 1) > 0) then return true end
+            end
+            return false
+        end
+    end
+    for _, name in ipairs(names) do
         if raw:find(name, 1, true) then return true end
     end
     return false
 end
 
--- dueOnly: the effect has run out, nothing was thrown in the last 3s, and a failed attempt is not retried for 10s
 local function enabledPotionTypes(dueOnly)
     local list = {}
     for _, potionType in ipairs(K.POTION_ORDER) do
@@ -3033,7 +3101,10 @@ local function onXbowTick(state)
         Input.setVirtual("use", true)
         local cart = K.findCart(job.floor, 2.5)
         local held = os.clock() - job.drawStart
-        if held >= K.INSTA_DRAW and (cart or held > 1.5) and eye then
+        -- bowPower rises with draw time (full power at 1s), so a far cart gets a longer draw: 0.2s up to 3 blocks, 1s from 10
+        local reach = eye and ((cart or (job.floor + Vector3.new(0, 0.35, 0))) - eye).Magnitude or 0
+        local needed = K.INSTA_DRAW + math.clamp((reach - 3) / 7, 0, 1) * 0.8
+        if held >= needed and (cart or held > 1.5) and eye then
             local point = cart and K.cartAimPoint(eye, cart) or (job.floor + Vector3.new(0, 0.35, 0))
             aimAt(point)
             job.holdAim = {point = point, untilTick = tick + 1}
@@ -3532,16 +3603,19 @@ end
 K.physics = K.findPhysics()
 if not K.physics then warn("[maneclient] auto escape cobweb: physics module not found, feature disabled") end
 
-function K.fetchWaterBucket()
+function K.fetchItemToHotbar(itemId)
     if K.escapeBusy then return end
     K.escapeBusy = true
     task.spawn(function()
         pcall(function()
             local invIndex = nil
             for k, item in pairs(Hands.inv.inventory) do
-                if type(k) == "number" and item and item.id == "water_bucket" then invIndex = k break end
+                if type(k) == "number" and item and item.id == itemId then invIndex = k break end
             end
-            if not invIndex then return end
+            if not invIndex then
+                if K.notifyFn then K.notifyFn("Auto Escape Cobweb", "No " .. itemId .. " in the inventory") end
+                return
+            end
             local targets = pickParkingSlots(1, {}, Hands.inv.selected)
             local hb = targets[1]
             if not hb then return end
@@ -3550,7 +3624,7 @@ function K.fetchWaterBucket()
             Net.send({a = "inv", op = "key", slot = invIndex + 10, target = hb})
             waitFor(function()
                 local st = Hands.inv.hotbar[hb]
-                return st ~= nil and st.id == "water_bucket"
+                return st ~= nil and st.id == itemId
             end, 1.0)
             Net.send({a = "inv", op = "close"})
         end)
@@ -3558,6 +3632,7 @@ function K.fetchWaterBucket()
     end)
 end
 
+-- water does not break the cobweb, so the way out is a pearl to a nearby spot that has no web
 function AUTO.escape(state)
     if not Cfg.AutoEscapeWeb or not K.physics or not state or not isAlive() or not u116_queue then return end
     if K.escapeBusy or AUTO.busy() then return end
@@ -3565,10 +3640,33 @@ function AUTO.escape(state)
     if tick - K.escapeLast < 10 then return end
     local inWeb = K.physics.webAt(state.pos) or K.physics.webAt(state.pos + Vector3.new(0, 0.9, 0))
     if not inWeb then return end
-    local slot = AUTO.slotById("water_bucket")
+    local slot = AUTO.slotById("ender_pearl")
     if not slot then
         K.escapeLast = tick
-        K.fetchWaterBucket()
+        K.fetchItemToHotbar("ender_pearl")
+        return
+    end
+    if (Hands.cooldownFraction("ender_pearl") or 0) > 0 then return end
+    local eye = Controller.eye()
+    if not eye then return end
+    -- eight directions: the spot 6 blocks out must not be a web, and the line to it must be open; the longest open line wins
+    local bestYaw, bestClear = nil, nil
+    for step = 0, 7 do
+        local a = math.rad(step * 45)
+        local d = Vector3.new(math.cos(a), 0, math.sin(a))
+        local spot = state.pos + d * 6
+        if not K.physics.webAt(spot) and not K.physics.webAt(spot + Vector3.new(0, 0.9, 0)) then
+            local hit = World.blockRay(eye, (d + Vector3.new(0, 0.3, 0)).Unit, 30, {"Solid"})
+            local clear = hit and hit.dist or 30
+            if clear >= 8 and (not bestClear or clear > bestClear) then
+                bestClear = clear
+                bestYaw = math.atan2(-d.X, -d.Z)
+            end
+        end
+    end
+    if not bestYaw then
+        K.escapeLast = tick
+        if K.notifyFn then K.notifyFn("Auto Escape Cobweb", "No open web-free spot to pearl to") end
         return
     end
     local prev = Hands.inv.selected
@@ -3577,7 +3675,7 @@ function AUTO.escape(state)
         pendingRestoreSlot = prev
         pendingRestoreTick = tick + 1
     end
-    silentLook(Controller.yaw, -math.rad(89))
+    silentLook(bestYaw, math.rad(20))
     u116_queue.uses = u116_queue.uses + 1
     K.escapeLast = tick
 end
@@ -3609,6 +3707,14 @@ function AURA.pick(eye)
 end
 
 -- enemy inside reach: the aura is about to hit, so a sword may be equipped
+function K.slotForId(id)
+    for i = 1, 9 do
+        local st = Hands.inv.hotbar[i]
+        if st and st.id == id then return i end
+    end
+    return nil
+end
+
 function AURA.enemyClose()
     return getClosestTarget(Config.REACH, 360) ~= nil
 end
@@ -3625,7 +3731,7 @@ function AURA.tick(state)
     local weapon = def and (def.kind == "sword" or def.kind == "axe" or def.kind == "spear" or def.kind == "mace" or def.kind == "trident")
     if not weapon then
         if AURA.enemyClose() then
-            local sw = getBestSwordSlot()
+            local sw = K.slotForId(Cfg.AuraWeapon) or getBestSwordSlot()
             if sw and Hands.inv.selected ~= sw then u116_queue.select = sw end
         end
         return
@@ -3906,6 +4012,7 @@ track(RunService.RenderStepped:Connect(function()
 end))
 
 unloadManeClient = function()
+    if K.autosaveSave then pcall(K.autosaveSave) end
     for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
@@ -3944,3 +4051,83 @@ unloadManeClient = function()
     env.ManeClientUnload = nil
 end
 env.ManeClientUnload = unloadManeClient
+
+-- Autosave | always on, no toggle: every switch, slider, dropdown and input by tab and title, the potion picks and
+-- the position of every floating button go to ManeClient/autosave.json and come back on the next launch
+function K.autosaveCollect()
+    local data = {ui = {}, pos = {}, potions = {}, lunge = K.lunge_speed}
+    for key, entry in pairs(K.ui) do
+        local v = entry.value
+        if v ~= nil and type(v) ~= "table" and type(v) ~= "function" then data.ui[key] = v end
+    end
+    for name, reg in pairs(K.floatReg) do
+        local pos = reg.btn.Position
+        data.pos[name] = {pos.X.Scale, pos.X.Offset, pos.Y.Scale, pos.Y.Offset}
+    end
+    if potionEnabled then
+        for potionType, on in pairs(potionEnabled) do data.potions[potionType] = on == true end
+    end
+    return data
+end
+
+function K.autosaveSignature(data)
+    local parts = {}
+    for key, v in pairs(data.ui) do table.insert(parts, key .. "=" .. tostring(v)) end
+    for name, p in pairs(data.pos) do table.insert(parts, name .. "@" .. table.concat(p, ",")) end
+    for name, on in pairs(data.potions) do table.insert(parts, name .. ":" .. tostring(on)) end
+    table.insert(parts, "lunge=" .. tostring(data.lunge))
+    table.sort(parts)
+    return table.concat(parts, "|")
+end
+
+function K.autosaveSave()
+    local data = K.autosaveCollect()
+    local sig = K.autosaveSignature(data)
+    if sig == K.autosaveLastSig then return end
+    saveToFile("autosave", data)
+    K.autosaveLastSig = sig
+    K.autosaveDirty = false
+end
+
+function K.autosaveLoad()
+    local data = loadFromFile("autosave")
+    if type(data) ~= "table" then return end
+    for key, value in pairs(data.ui or {}) do
+        local entry = K.ui[key]
+        if entry and entry.el then
+            entry.value = value
+            pcall(function()
+                if entry.kind == "Dropdown" then entry.el:Select(value) else entry.el:Set(value) end
+            end)
+            if entry.cb then pcall(entry.cb, value) end
+        end
+    end
+    for name, p in pairs(data.pos or {}) do
+        local reg = K.floatReg[name]
+        if reg and type(p) == "table" and #p == 4 then
+            reg.btn.Position = UDim2.new(p[1], p[2], p[3], p[4])
+        end
+    end
+    if potionEnabled and type(data.potions) == "table" then
+        for potionType in pairs(potionEnabled) do potionEnabled[potionType] = data.potions[potionType] == true end
+        if potionHost then
+            for _, tr in ipairs(potionHost.triggers) do pcall(tr.refresh) end
+        end
+    end
+    if type(data.lunge) == "number" then K.lunge_speed = data.lunge end
+    K.autosaveLastSig = K.autosaveSignature(K.autosaveCollect())
+    K.autosaveDirty = false
+end
+
+pcall(K.autosaveLoad)
+
+do
+    local acc = 0
+    track(RunService.Heartbeat:Connect(function(dt)
+        acc = acc + dt
+        if acc >= 3 then
+            acc = 0
+            pcall(K.autosaveSave)
+        end
+    end))
+end
