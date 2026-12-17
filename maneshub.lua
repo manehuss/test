@@ -364,7 +364,7 @@ local function onPreTick(state)
     end
 
     if not Cfg.AutoMace and not elytraTargetId then return end
-    local reach = Config.REACH + (K.extraReach or 0)
+    local reach = K.reach(Config.REACH)
     local hasMace = getBestMaceSlot(state.fallDistance) ~= nil
     if not hasMace then return end
 
@@ -439,7 +439,7 @@ local function onShieldTick(state)
     if not Cfg.ShieldBreaker or not state or not isAlive() or not u116_queue then return end
     if Controller.tickCount - K.lastShieldHitTick < 8 then return end
     if lastMaceSmashTick == Controller.tickCount or u116_queue.attacks > 0 or u116_queue.select then return end
-    local target = getClosestTarget(Config.REACH + (K.extraReach or 0), 360)
+    local target = getClosestTarget(K.reach(Config.REACH), 360)
     if not target or not target.model then return end
     if target.model:GetAttribute("Using") ~= "shield" then return end
     if (K.shieldLock[target.id] or 0) > Controller.tickCount then return end
@@ -1488,7 +1488,7 @@ SettingsTab:Slider({
     Step = 0.25,
     Value = {Min = 0, Max = 10, Default = 0},
     Callback = function(val)
-        K.extraReach = val
+        K.extraReach = math.min(val, K.REACH_CAP - Config.REACH)
     end,
 })
 
@@ -1689,9 +1689,9 @@ SettingsTab:Slider({
     Title = "Hitbox Size",
     Desc = "How many blocks bigger the hitbox is on every side.",
     Step = 0.25,
-    Value = {Min = 0.25, Max = 10, Default = 0.5},
+    Value = {Min = 0.25, Max = 1.25, Default = 0.5},
     Callback = function(val)
-        K.hitboxSize = val
+        K.hitboxSize = math.min(val, 1.25)
     end,
 })
 
@@ -2834,9 +2834,29 @@ end
 
 -- aim down once, then per potion: select it, hold use until the game has taken the use, release, and confirm the stack
 -- went down. A failed one is retried once. About 0.1s per potion.
+function K.potionAim()
+    local state = Controller.state
+    local eye = Controller.eye()
+    if not state or not eye then return nil end
+    local best, bestD = nil, 30
+    for _, t in ipairs(World.targets()) do
+        local d = (t.feet - state.pos).Magnitude
+        if d <= bestD then best, bestD = t, d end
+    end
+    if not best then return nil end
+    local _, yaw, pitch = getBestAimPointAndAngles(eye, best)
+    local lift = math.clamp(bestD / 40, 0.05, 0.4)
+    return yaw, pitch - lift
+end
+
 function K.lobPotions(list)
     local origPitch = Controller.pitch
-    Controller.pitch = math.rad(-80)
+    local aimYaw, aimPitch = K.potionAim()
+    if aimYaw then
+        silentLook(aimYaw, aimPitch)
+    else
+        Controller.pitch = math.rad(-80)
+    end
     for _, entry in ipairs(list) do
         local startStack = Hands.inv.hotbar[entry.slot]
         local startCount = startStack and (startStack.count or 1) or 1
@@ -3251,7 +3271,7 @@ local function finishXbow(job)
     if Hands.using and (Hands.using.kind == "crossbow" or Hands.using.kind == "bow") then pcall(Hands.stopUsing, false) end
     if u116_queue and Hands.inv.selected ~= job.prevSlot then u116_queue.select = job.prevSlot end
     xbowJob = nil
-    task.delay(0.5, ensureCartStock)
+    task.delay(0.15, ensureCartStock)
 end
 
 local function onXbowTick(state)
@@ -3305,7 +3325,7 @@ local function onXbowTick(state)
         end
         if not ready then
             job.waited = (job.waited or 0) + 1
-            if job.waited > 30 then
+            if job.waited > 12 then
                 notify("Xbow Cart", "The rail did not place")
                 finishXbow(job)
             end
@@ -3950,6 +3970,11 @@ end
 
 -- reach: Config.REACH is the base, the game's own REACH_LENIENCY is the most the server forgives, a spear reaches def.maxReach.
 K.extraReach = 0
+K.REACH_CAP = Config.REACH + Config.REACH_LENIENCY
+
+function K.reach(base)
+    return math.min((base or Config.REACH) + K.extraReach, K.REACH_CAP)
+end
 
 function K.maceMode()
     return Cfg.AutoMace or elytraTargetId ~= nil
@@ -3970,7 +3995,7 @@ end
 function K.weaponReach(held)
     local def = held and Items.def(held)
     if def and def.kind == "spear" and def.maxReach then return def.maxReach end
-    return Config.REACH + K.extraReach
+    return K.reach(Config.REACH)
 end
 
 -- in mace modes a target past normal reach is hit with the spear (it reaches further) before the mace swap
@@ -3978,7 +4003,7 @@ function K.meleeSlotFor(target, eye)
     local spearSlot = K.spearSlot()
     if spearSlot and K.maceMode() and target and eye then
         local center = target.feet + Vector3.new(0, (target.height or 1.8) * 0.5, 0)
-        if (center - eye).Magnitude > Config.REACH + K.extraReach then return spearSlot end
+        if (center - eye).Magnitude > K.reach(Config.REACH) then return spearSlot end
     end
     return nil
 end
@@ -3986,7 +4011,7 @@ end
 -- Hitbox Expander | separate from Kill Aura, it only acts on your own taps. When your look misses every real hitbox but
 -- crosses an enlarged one inside reach, the swing is silent-aimed at that player's real body so the hit lands on them.
 K.hitboxOn = false
-K.hitboxSize = 0.5
+K.hitboxSize = math.min(0.5, 1.25)
 
 function K.hitboxAssist(state)
     if not K.hitboxOn or not u116_queue or (u116_queue.attacks or 0) <= 0 or not isAlive() then return end
@@ -3994,7 +4019,7 @@ function K.hitboxAssist(state)
     if not eye then return end
     local held = Hands.held()
     local def = held and Items.def(held)
-    local reach = ((def and def.kind == "spear" and def.maxReach) or Config.REACH) + K.extraReach
+    local reach = K.reach((def and def.kind == "spear" and def.maxReach) or Config.REACH)
     local look = Controller.look()
     local targets = World.targets()
     for _, t in ipairs(targets) do
@@ -4003,7 +4028,7 @@ function K.hitboxAssist(state)
     end
     local best, bestDist = nil, nil
     for _, t in ipairs(targets) do
-        local d = World.rayBox(eye, look, t.feet, t.height, K.hitboxSize, t.width)
+        local d = World.rayBox(eye, look, t.feet, t.height, math.min(K.hitboxSize, 1.25), t.width)
         if d then
             local aimDir = getBestAimPointAndAngles(eye, t)
             local realDist = World.rayBox(eye, aimDir, t.feet, t.height, 0, t.width)
@@ -4026,7 +4051,7 @@ end
 
 function AURA.enemyClose()
     local spearSlot, spearReach = K.spearSlot()
-    local reach = (K.maceMode() and spearSlot) and spearReach or (Config.REACH + K.extraReach)
+    local reach = K.reach((K.maceMode() and spearSlot) and spearReach or Config.REACH)
     return getClosestTarget(reach, 360)
 end
 
@@ -4516,7 +4541,7 @@ track(RunService.Heartbeat:Connect(function()
         return
     end
     local seen = {}
-    local grow = K.hitboxOn and K.hitboxSize or 0
+    local grow = K.hitboxOn and math.min(K.hitboxSize, 1.25) or 0
     local ok = pcall(function()
         for _, t in ipairs(World.targets()) do
             seen[t.id] = true
