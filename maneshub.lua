@@ -77,6 +77,7 @@ local Cfg = {
     AutoTotem           = false,
     AutoCobweb          = false,
     AutoEscapeWeb       = false,
+    BreachSwap          = false,
     AuraWeapon          = "netherite_sword",
     AntiKB              = false,
     XbowAntiKB          = true,
@@ -309,7 +310,7 @@ local function queueMaceSmash(target)
         aimLook, aimYaw, aimPitch = Controller.look(), Controller.yaw, Controller.pitch
     end
     local effFall = Cfg.MaceFallSpoof and math.max(state.fallDistance, Cfg.MaceSpoofHeight) or state.fallDistance
-    local maceSlot = getBestMaceSlot(effFall)
+    local maceSlot = (Cfg.BreachSwap and K.breachMaceSlot and K.breachMaceSlot()) or getBestMaceSlot(effFall)
     if not maceSlot then return false end
     -- stun slam: a shielding target takes an axe hit first, the mace follows about 0.1s later
     local followUp = false
@@ -348,6 +349,7 @@ local function queueMaceSmash(target)
     lastMaceSmashTick = Controller.tickCount
     if K.playMaceSound then K.playMaceSound() end
     if K.noteMaceHit then K.noteMaceHit(target) end
+    if Cfg.BreachSwap and K.breachStart then K.breachStart(target) end
     return true
 end
 
@@ -362,7 +364,7 @@ local function onPreTick(state)
     end
 
     if not Cfg.AutoMace and not elytraTargetId then return end
-    local reach = Config.REACH
+    local reach = Config.REACH + (K.extraReach or 0)
     local hasMace = getBestMaceSlot(state.fallDistance) ~= nil
     if not hasMace then return end
 
@@ -437,7 +439,7 @@ local function onShieldTick(state)
     if not Cfg.ShieldBreaker or not state or not isAlive() or not u116_queue then return end
     if Controller.tickCount - K.lastShieldHitTick < 8 then return end
     if lastMaceSmashTick == Controller.tickCount or u116_queue.attacks > 0 or u116_queue.select then return end
-    local target = getClosestTarget(Config.REACH, 360)
+    local target = getClosestTarget(Config.REACH + (K.extraReach or 0), 360)
     if not target or not target.model then return end
     if target.model:GetAttribute("Using") ~= "shield" then return end
     if (K.shieldLock[target.id] or 0) > Controller.tickCount then return end
@@ -1482,9 +1484,9 @@ SettingsTab:Toggle({
 
 SettingsTab:Slider({
     Title = "Extra Reach",
-    Desc = "Added to the normal 3 block reach, capped at the game's own reach leniency. Beyond that the server tends to refuse hits.",
-    Step = 0.05,
-    Value = {Min = 0, Max = Config.REACH_LENIENCY or 1.25, Default = 0},
+    Desc = "Added to the normal 3 block reach for the aura, the mace modes and the spear. The server decides how far it accepts, raise it until hits stop landing.",
+    Step = 0.25,
+    Value = {Min = 0, Max = 10, Default = 0},
     Callback = function(val)
         K.extraReach = val
     end,
@@ -1661,6 +1663,17 @@ MiscTab:Input({
     end,
 })
 
+SettingsTab:Section({ Title = "Breach Swap" })
+
+SettingsTab:Toggle({
+    Title = "Breach Swap",
+    Desc = "Mace hits use the mace with the Breach enchant first, then it swaps straight to your sword and lands a crit. Needs a Breach mace and a sword in the hotbar.",
+    Default = false,
+    Callback = function(val)
+        Cfg.BreachSwap = val
+    end,
+})
+
 SettingsTab:Section({ Title = "Hitbox Expander" })
 
 SettingsTab:Toggle({
@@ -1675,8 +1688,8 @@ SettingsTab:Toggle({
 SettingsTab:Slider({
     Title = "Hitbox Size",
     Desc = "How many blocks bigger the hitbox is on every side.",
-    Step = 0.05,
-    Value = {Min = 0.1, Max = 1.5, Default = 0.5},
+    Step = 0.25,
+    Value = {Min = 0.25, Max = 10, Default = 0.5},
     Callback = function(val)
         K.hitboxSize = val
     end,
@@ -2819,8 +2832,36 @@ local function pickParkingSlots(count, reserved, prevSlot)
     return slots
 end
 
--- Potions | one tap: park every wanted potion on the hotbar with hotbar-number swaps (no cursor), splash them one per
--- tick from K.potionTick, then swap everything back
+-- aim down once, then per potion: select it, hold use until the game has taken the use, release, and confirm the stack
+-- went down. A failed one is retried once. About 0.1s per potion.
+function K.lobPotions(list)
+    local origPitch = Controller.pitch
+    Controller.pitch = math.rad(-80)
+    for _, entry in ipairs(list) do
+        local startStack = Hands.inv.hotbar[entry.slot]
+        local startCount = startStack and (startStack.count or 1) or 1
+        local function consumed()
+            local it = Hands.inv.hotbar[entry.slot]
+            return it == nil or it.id ~= "splash_potion" or it.potion ~= entry.type or (it.count or 1) < startCount
+        end
+        for attempt = 1, 2 do
+            Hands.select(entry.slot)
+            task.wait(0.03)
+            Input.setVirtual("use", true)
+            if u116_queue then
+                waitFor(function() return u116_queue.uses == 0 end, 0.3)
+            end
+            task.wait(0.02)
+            Input.setVirtual("use", false)
+            if waitFor(consumed, 0.6) then break end
+        end
+        entry.done = consumed()
+    end
+    Controller.pitch = origPitch
+end
+
+-- Potions | one tap: park every wanted potion on the hotbar with hotbar-number swaps (no cursor), splash them all,
+-- then swap everything back
 local function throwPotions(types)
     if potionBusy or not isAlive() then return end
     potionBusy = true
@@ -2878,9 +2919,7 @@ local function throwPotions(types)
 
         if #list > 0 then
             table.sort(list, function(a, b) return order[a.type] < order[b.type] end)
-            K.potionJob = {items = list, idx = 1, tries = 0, started = os.clock(), prev = prevSlot}
-            waitFor(function() return K.potionJob == nil end, 5)
-            K.potionJob = nil
+            K.lobPotions(list)
             for _, e in ipairs(list) do
                 if e.done then
                     lastPotionThrow[e.type] = tick()
@@ -2888,6 +2927,7 @@ local function throwPotions(types)
                     table.insert(missing, e.type)
                 end
             end
+            pcall(Hands.select, prevSlot)
         end
 
         local back = {}
@@ -3722,49 +3762,29 @@ function AUTO.catch(state)
     end
 end
 
--- Potions, tick side: one potion per tick, select + silent aim at your own feet + use, then confirm the stack went down
-function K.potionTick(state)
-    local job = K.potionJob
-    if not job then return end
-    if not state or not isAlive() or not u116_queue or os.clock() - job.started > 5 then
-        K.potionJob = nil
-        return
+function K.breachTick(state)
+    local f = K.breachFollow
+    if not f then return end
+    if os.clock() - f.started > 1 then K.breachFollow = nil return end
+    if os.clock() < f.at then return end
+    if not state or not isAlive() or not u116_queue or AUTO.busy() then return end
+    local eye = Controller.eye()
+    local swordSlot = K.slotForId(Cfg.AuraWeapon) or getBestSwordSlot()
+    local target = nil
+    for _, t in ipairs(World.targets()) do
+        if t.id == f.id then target = t break end
     end
-    local item = job.items[job.idx]
-    if not item then
-        if job.prev and Hands.inv.selected ~= job.prev then u116_queue.select = job.prev end
-        K.potionJob = nil
-        return
+    K.breachFollow = nil
+    if not eye or not swordSlot or not target then return end
+    local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, target)
+    if Hands.inv.selected ~= swordSlot then u116_queue.select = swordSlot end
+    K.critSpoof(state)
+    silentLook(aimYaw, aimPitch)
+    u116_queue.attacks = 1
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = Controller.look(), target = target})
     end
-    if AUTO.busy() then return end
-    if job.sentAt then
-        local stack = Hands.inv.hotbar[item.slot]
-        local gone = stack == nil or stack.id ~= "splash_potion" or stack.potion ~= item.type or (stack.count or 1) < item.startCount
-        if gone then
-            item.done = true
-            job.idx = job.idx + 1
-            job.sentAt = nil
-            job.tries = 0
-        elseif os.clock() - job.sentAt > 0.35 then
-            job.sentAt = nil
-            job.tries = job.tries + 1
-            if job.tries >= 3 then
-                job.idx = job.idx + 1
-                job.tries = 0
-            end
-        end
-        return
-    end
-    local stack = Hands.inv.hotbar[item.slot]
-    if not isPotion(stack, item.type) then
-        job.idx = job.idx + 1
-        return
-    end
-    item.startCount = stack.count or 1
-    if Hands.inv.selected ~= item.slot then u116_queue.select = item.slot end
-    silentLook(Controller.yaw, -math.rad(80))
-    u116_queue.uses = u116_queue.uses + 1
-    job.sentAt = os.clock()
 end
 
 -- Auto Escape Cobweb | stuck in a web: find a water bucket, park it on the hotbar if it is in the inventory, aim at your
@@ -3874,7 +3894,7 @@ table.insert(Controller.beforeTick, 6, AUTO.pearl)
 table.insert(Controller.beforeTick, 7, AUTO.gapple)
 table.insert(Controller.beforeTick, 8, AUTO.web)
 table.insert(Controller.beforeTick, 9, AUTO.catch)
-table.insert(Controller.beforeTick, 9, K.potionTick)
+table.insert(Controller.beforeTick, 9, K.breachTick)
 table.insert(Controller.beforeTick, 9, AUTO.escape)
 
 local AURA = {}
@@ -3898,6 +3918,28 @@ function AURA.pick(eye)
 end
 
 -- enemy inside reach: the aura is about to hit, so a sword may be equipped
+-- what a crit needs in the attack snapshot: falling, off the ground, not sprinting, moving down
+function K.critSpoof(state)
+    state.fallDistance = math.max(state.fallDistance, 0.3)
+    state.onGround = false
+    state.sprinting = false
+    local v = state.vel
+    if v and v.Y > -0.1 then state.vel = Vector3.new(v.X, -0.1, v.Z) end
+end
+
+-- Breach Swap | the mace that carries the Breach enchant goes first, then straight to the sword with a crit
+function K.breachMaceSlot()
+    for i = 1, 9 do
+        local st = Hands.inv.hotbar[i]
+        if st and tostring(st.id):find("mace") and st.ench and st.ench.breach then return i end
+    end
+    return nil
+end
+
+function K.breachStart(target)
+    K.breachFollow = {id = target.id, at = os.clock() + 0.05, started = os.clock()}
+end
+
 function K.slotForId(id)
     for i = 1, 9 do
         local st = Hands.inv.hotbar[i]
@@ -3952,7 +3994,7 @@ function K.hitboxAssist(state)
     if not eye then return end
     local held = Hands.held()
     local def = held and Items.def(held)
-    local reach = (def and def.kind == "spear" and def.maxReach) or Config.REACH
+    local reach = ((def and def.kind == "spear" and def.maxReach) or Config.REACH) + K.extraReach
     local look = Controller.look()
     local targets = World.targets()
     for _, t in ipairs(targets) do
@@ -4288,7 +4330,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.hitboxAssist or list[i] == K.potionTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.hitboxAssist or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
@@ -4318,6 +4360,7 @@ unloadManeClient = function()
     if K.catchGui then K.catchGui:Destroy() end
     if K.maceSound then K.maceSound:Destroy() end
     if K.music then K.music:Destroy() end
+    if K.vizClear then K.vizClear() end
     if K.instaGui then K.instaGui:Destroy() end
     if K.akRestore then pcall(K.akRestore) end
     pcall(function() Window:Destroy() end)
@@ -4415,6 +4458,97 @@ VisualTab:Toggle({
     Callback = function(val)
         K.impactOn = val
         if val then task.spawn(K.ensureImpactImage) else K.impactWatch = nil end
+    end,
+})
+
+-- Texture packs | the same two on/off switches the game's own Texture Packs card flips: Settings.options[key] plus Settings.save().
+-- They only change what you see and hear.
+do
+    local okSettings, gameSettings = pcall(resolveModule, Client, "Core.Settings")
+    if okSettings and type(gameSettings) == "table" and type(gameSettings.options) == "table"
+        and type(gameSettings.save) == "function" then
+        local function packToggle(title, desc, key)
+            VisualTab:Toggle({
+                Title = title,
+                Desc = desc,
+                Default = gameSettings.options[key] == true,
+                Callback = function(val)
+                    if gameSettings.options[key] ~= val then
+                        gameSettings.options[key] = val
+                        pcall(gameSettings.save)
+                    end
+                end,
+            })
+        end
+        packToggle("Owner's Pack", "Dark hotbar, inventory and buttons, purple hearts, selection and particles, and the pack's item images. Only you see it.", "indozePack")
+        packToggle("Enhanced Hit Sounds", "Replaces the sound you hear when a player gets hurt. Only you hear it.", "hitSoundPack")
+    else
+        warn("[maneclient] texture packs: the game's Settings module was not found")
+    end
+end
+
+-- Hitbox boxes | white is the real hitbox, red is the enlarged one while the Hitbox Expander is on
+K.vizOn = false
+K.vizBoxes = {}
+
+function K.vizClear()
+    for id, entry in pairs(K.vizBoxes) do
+        entry.real:Destroy()
+        entry.big:Destroy()
+        K.vizBoxes[id] = nil
+    end
+end
+
+function K.vizMake(color, transparency)
+    local box = Instance.new("BoxHandleAdornment")
+    box.Adornee = workspace.Terrain
+    box.AlwaysOnTop = true
+    box.ZIndex = 1
+    box.Color3 = color
+    box.Transparency = transparency
+    box.Parent = workspace.Terrain
+    return box
+end
+
+track(RunService.Heartbeat:Connect(function()
+    if not K.vizOn then
+        if next(K.vizBoxes) then K.vizClear() end
+        return
+    end
+    local seen = {}
+    local grow = K.hitboxOn and K.hitboxSize or 0
+    local ok = pcall(function()
+        for _, t in ipairs(World.targets()) do
+            seen[t.id] = true
+            local entry = K.vizBoxes[t.id]
+            if not entry then
+                entry = {real = K.vizMake(Color3.new(1, 1, 1), 0.65), big = K.vizMake(Color3.fromRGB(255, 60, 60), 0.8)}
+                K.vizBoxes[t.id] = entry
+            end
+            local w, h = t.width, t.height
+            local center = (t.feet + Vector3.new(0, h / 2, 0)) * Config.BLOCK
+            entry.real.CFrame = CFrame.new(center)
+            entry.real.Size = Vector3.new(w, h, w) * Config.BLOCK
+            entry.big.Visible = grow > 0
+            entry.big.CFrame = CFrame.new(center)
+            entry.big.Size = Vector3.new(w + 2 * grow, h + 2 * grow, w + 2 * grow) * Config.BLOCK
+        end
+    end)
+    for id, entry in pairs(K.vizBoxes) do
+        if not seen[id] or not ok then
+            entry.real:Destroy()
+            entry.big:Destroy()
+            K.vizBoxes[id] = nil
+        end
+    end
+end))
+
+VisualTab:Toggle({
+    Title = "Show Hitboxes",
+    Desc = "Draws a box around every enemy. White is the real hitbox, red is the enlarged one while the Hitbox Expander is on.",
+    Default = false,
+    Callback = function(val)
+        K.vizOn = val
     end,
 })
 
