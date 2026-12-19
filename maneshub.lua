@@ -310,7 +310,7 @@ local function queueMaceSmash(target)
         aimLook, aimYaw, aimPitch = Controller.look(), Controller.yaw, Controller.pitch
     end
     local effFall = Cfg.MaceFallSpoof and math.max(state.fallDistance, Cfg.MaceSpoofHeight) or state.fallDistance
-    local maceSlot = (Cfg.BreachSwap and K.breachMaceSlot and K.breachMaceSlot()) or getBestMaceSlot(effFall)
+    local maceSlot = getBestMaceSlot(effFall)
     if not maceSlot then return false end
     -- stun slam: a shielding target takes an axe hit first, the mace follows about 0.1s later
     local followUp = false
@@ -349,7 +349,6 @@ local function queueMaceSmash(target)
     lastMaceSmashTick = Controller.tickCount
     if K.playMaceSound then K.playMaceSound() end
     if K.noteMaceHit then K.noteMaceHit(target) end
-    if Cfg.BreachSwap and K.breachStart then K.breachStart(target) end
     return true
 end
 
@@ -1667,10 +1666,20 @@ SettingsTab:Section({ Title = "Breach Swap" })
 
 SettingsTab:Toggle({
     Title = "Breach Swap",
-    Desc = "Mace hits use the mace with the Breach enchant first, then it swaps straight to your sword and lands a crit. Needs a Breach mace and a sword in the hotbar.",
+    Desc = "Tap attack while jumping: after the delay below it hits with the Breach mace, then swaps to your sword for a crit. No fall height needed. Needs a Breach mace and a sword in the hotbar.",
     Default = false,
     Callback = function(val)
         Cfg.BreachSwap = val
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Breach Swap Delay",
+    Desc = "How long after your tap the swap begins. 5 is about 0.5 seconds, 10 is about 4 seconds, the lowest settings still wait 0.2s.",
+    Step = 1,
+    Value = {Min = 1, Max = 10, Default = 5},
+    Callback = function(val)
+        K.breachScale = val
     end,
 })
 
@@ -2873,6 +2882,22 @@ end
 
 -- one potion from the inventory onto a hotbar slot: the hotbar-number swap first, then the cursor clicks the game's own
 -- inventory screen uses if the swap did not land. Never leaves an item on the cursor.
+-- what potion-like stacks the hub can see, so a "not found" is never a mystery
+function K.potionSummary()
+    local seen = {}
+    local function add(st, where)
+        if st and tostring(st.id):find("potion") then
+            table.insert(seen, where .. " " .. tostring(st.id) .. ":" .. tostring(st.potion) .. " x" .. tostring(st.count or 1))
+        end
+    end
+    for i = 1, 9 do add(Hands.inv.hotbar[i], "hotbar") end
+    for k, st in pairs(Hands.inv.inventory) do
+        if type(k) == "number" then add(st, "inv") end
+    end
+    if #seen == 0 then return "no potion items at all" end
+    return table.concat(seen, ", ", 1, math.min(#seen, 6))
+end
+
 function K.parkPotion(mv, hbSlot)
     local function landed() return isPotion(Hands.inv.hotbar[hbSlot], mv.type) end
     local function dropCursor()
@@ -2923,6 +2948,7 @@ local function throwPotions(types)
     local order = {}
     for i, t in ipairs(K.POTION_ORDER) do order[t] = i end
     local list, pending, reserved, missing, parked, stuck = {}, {}, {}, {}, {}, {}
+    local why = {}
 
     local ok, err = pcall(function()
         -- 1. what is on the hotbar already, and what has to come out of the inventory
@@ -2937,6 +2963,7 @@ local function throwPotions(types)
                     table.insert(pending, {type = potionType, invSlot = idx + 10})
                 else
                     table.insert(missing, potionType)
+                    why[potionType] = "no splash_potion:" .. potionType .. " in the hotbar or inventory. I can see: " .. K.potionSummary()
                 end
             end
         end
@@ -2955,9 +2982,11 @@ local function throwPotions(types)
                         table.insert(list, {slot = hb, type = mv.type})
                     else
                         table.insert(missing, mv.type)
+                        why[mv.type] = "found in the inventory but moving it to the hotbar failed (swap and clicks)"
                     end
                 else
                     table.insert(missing, mv.type)
+                    why[mv.type] = "no hotbar slot was free to put it in"
                 end
             end
             Net.send({a = "inv", op = "close"})
@@ -2973,6 +3002,7 @@ local function throwPotions(types)
                     lastPotionThrow[e.type] = tick()
                 else
                     table.insert(missing, e.type)
+                    why[e.type] = "it was on the hotbar but the game did not take the throw"
                 end
             end
         end
@@ -2996,7 +3026,7 @@ local function throwPotions(types)
         K.potionRetry[potionType] = tick() + 10
         if tick() - (K.potionWarn[potionType] or -100) > 30 then
             K.potionWarn[potionType] = tick()
-            notify("Potions", (K.POTION_NAMES[potionType] or potionType) .. " was not thrown: not found or the move failed")
+            notify("Potions", (K.POTION_NAMES[potionType] or potionType) .. " was not thrown: " .. (why[potionType] or "unknown reason"))
         end
     end
     if #stuck > 0 then notify("Potions", "Could not put every hotbar item back, check your hotbar") end
@@ -3810,20 +3840,58 @@ function AUTO.catch(state)
     end
 end
 
+-- Breach Swap | your own attack tap arms it. After the delay from the scale (5 is 0.5s, 10 is about 4s, never under 0.2s)
+-- and only while you are in the air, a jump is enough and no height is needed, it hits with the Breach mace, then swaps to
+-- the sword and lands a crit.
+K.breachScale = 5
+K.breachJob = nil
+
+function K.breachDelay()
+    return math.max(0.2, 0.5 * 2 ^ ((K.breachScale - 5) * 0.6))
+end
+
+-- runs first in every tick, so an attack already queued at that point is your own tap
+function K.breachArm(state)
+    if not Cfg.BreachSwap or K.breachJob or not u116_queue then return end
+    if (u116_queue.attacks or 0) <= 0 then return end
+    K.breachJob = {stage = "wait", at = os.clock() + K.breachDelay(), started = os.clock()}
+end
+
 function K.breachTick(state)
-    local f = K.breachFollow
-    if not f then return end
-    if os.clock() - f.started > 1 then K.breachFollow = nil return end
-    if os.clock() < f.at then return end
+    local job = K.breachJob
+    if not job then return end
+    if os.clock() - job.started > 12 then K.breachJob = nil return end
+    if os.clock() < job.at then return end
     if not state or not isAlive() or not u116_queue or AUTO.busy() then return end
     local eye = Controller.eye()
+    if not eye then K.breachJob = nil return end
+
+    if job.stage == "wait" then
+        if state.onGround then K.breachJob = nil return end
+        local maceSlot = K.breachMaceSlot()
+        local target = getClosestTarget(Config.REACH, 360)
+        if not maceSlot or not target then K.breachJob = nil return end
+        local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, target)
+        if Hands.inv.selected ~= maceSlot then u116_queue.select = maceSlot end
+        silentLook(aimYaw, aimPitch)
+        u116_queue.attacks = 1
+        if u224_targets then
+            table.clear(u224_targets)
+            table.insert(u224_targets, {look = Controller.look(), target = target})
+        end
+        job.stage = "sword"
+        job.at = os.clock() + 0.05
+        job.id = target.id
+        return
+    end
+
     local swordSlot = K.slotForId(Cfg.AuraWeapon) or getBestSwordSlot()
     local target = nil
     for _, t in ipairs(World.targets()) do
-        if t.id == f.id then target = t break end
+        if t.id == job.id then target = t break end
     end
-    K.breachFollow = nil
-    if not eye or not swordSlot or not target then return end
+    K.breachJob = nil
+    if not swordSlot or not target then return end
     local _, aimYaw, aimPitch = getBestAimPointAndAngles(eye, target)
     if Hands.inv.selected ~= swordSlot then u116_queue.select = swordSlot end
     K.critSpoof(state)
@@ -3943,6 +4011,7 @@ table.insert(Controller.beforeTick, 7, AUTO.gapple)
 table.insert(Controller.beforeTick, 8, AUTO.web)
 table.insert(Controller.beforeTick, 9, AUTO.catch)
 table.insert(Controller.beforeTick, 9, K.breachTick)
+table.insert(Controller.beforeTick, 1, K.breachArm)
 table.insert(Controller.beforeTick, 9, K.potionAimTick)
 table.insert(Controller.beforeTick, 9, AUTO.escape)
 
@@ -3983,10 +4052,6 @@ function K.breachMaceSlot()
         if st and tostring(st.id):find("mace") and st.ench and st.ench.breach then return i end
     end
     return nil
-end
-
-function K.breachStart(target)
-    K.breachFollow = {id = target.id, at = os.clock() + 0.05, started = os.clock()}
 end
 
 function K.slotForId(id)
@@ -4354,7 +4419,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
