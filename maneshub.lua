@@ -64,6 +64,7 @@ local Controller = resolveModule(Client, "Player.Controller")
 local Hands      = resolveModule(Client, "Player.Hands")
 local World      = resolveModule(Client, "WorldView.World")
 local RunService = game:GetService("RunService")
+K.UIS = game:GetService("UserInputService")
 
 -- AUTO MACE
 local Cfg = {
@@ -340,6 +341,7 @@ local function queueMaceSmash(target)
         if savedYaw == nil then savedYaw = Controller.yaw; savedPitch = Controller.pitch end
         Controller.yaw = aimYaw
         Controller.pitch = aimPitch
+        K.headNote(aimYaw, aimPitch)
     end
     u116_queue.attacks = 1
     if u224_targets then
@@ -362,7 +364,7 @@ local function onPreTick(state)
         pendingRestoreSlot = nil
     end
 
-    if not Cfg.AutoMace and not elytraTargetId then return end
+    if not Cfg.AutoMace and not elytraTargetId and not K.triTargetId then return end
     local reach = Config.REACH
     local hasMace = getBestMaceSlot(state.fallDistance) ~= nil
     if not hasMace then return end
@@ -423,6 +425,7 @@ function K.stunSlamStart(target)
     end
     Controller.yaw = aimYaw
     Controller.pitch = aimPitch
+    K.headNote(aimYaw, aimPitch)
     u116_queue.attacks = 1
     if u224_targets then
         table.clear(u224_targets)
@@ -449,7 +452,7 @@ local function onShieldTick(state)
     local origSlot = Hands.inv.selected
     if Hands.using and Hands.using.kind == "shield" then pcall(Hands.stopUsing, false) end
     -- after the axe: mace only while AutoMace or the Ely chain is running, otherwise the sword as before
-    local maceMode = Cfg.AutoMace or elytraTargetId ~= nil
+    local maceMode = Cfg.AutoMace or elytraTargetId ~= nil or K.triTargetId ~= nil
     local followSlot = getBestSwordSlot() or origSlot
     if maceMode then followSlot = getBestMaceSlot(state.fallDistance) or followSlot end
     if axeSlot ~= origSlot then
@@ -466,6 +469,7 @@ local function onShieldTick(state)
     end
     Controller.yaw = aimYaw
     Controller.pitch = aimPitch
+    K.headNote(aimYaw, aimPitch)
     u116_queue.attacks = 1
     if u224_targets then
         table.clear(u224_targets)
@@ -498,6 +502,48 @@ local EL = {
     aimRockets = 0,
 }
 
+-- Head Turn | silent aim never moves the screen, it turns the head. Every silent look is noted here. For K.headHold ticks after
+-- it, then a K.headFade tick blend back to your real look, the "l" field of Net.state (the look the game replicates for other
+-- players' head and pitch) carries the noted look instead of the real one. Camera, movement and attack packets are untouched:
+-- they read Controller.yaw and Controller.pitch, which are restored every tick. Your own third-person head is not changed.
+K.headOn = true
+K.headHold = 6
+K.headFade = 4
+K.head = nil
+K.headDead = false
+
+function K.headNote(yaw, pitch)
+    if not K.headOn then return end
+    K.head = {look = CFrame.fromEulerAnglesYXZ(pitch, yaw, 0).LookVector, tick = Controller.tickCount}
+end
+
+function K.headWeight()
+    local h = K.head
+    if not h then return 0 end
+    local age = Controller.tickCount - h.tick
+    if age <= K.headHold then return 1 end
+    local f = (age - K.headHold) / math.max(K.headFade, 1)
+    if f >= 1 then
+        K.head = nil
+        return 0
+    end
+    return 1 - f
+end
+
+K.netStateOrig = Net.state
+K.netStateHook = function(p)
+    local h = K.head
+    if K.headOn and not K.headDead and h and type(p) == "table" and typeof(p.l) == "Vector3" and h.tick ~= Controller.tickCount then
+        local w = K.headWeight()
+        if w > 0 then
+            local mixed = p.l:Lerp(h.look, w)
+            if mixed.Magnitude > 1e-3 then p.l = mixed.Unit end
+        end
+    end
+    return K.netStateOrig(p)
+end
+Net.state = K.netStateHook
+
 local function silentLook(yaw, pitch)
     if savedYaw == nil then
         savedYaw = Controller.yaw
@@ -505,6 +551,7 @@ local function silentLook(yaw, pitch)
     end
     Controller.yaw = yaw
     Controller.pitch = pitch
+    K.headNote(yaw, pitch)
 end
 
 local function findTargetById(id)
@@ -1704,6 +1751,69 @@ SettingsTab:Slider({
     end,
 })
 
+SettingsTab:Section({ Title = "Head Turn" })
+
+SettingsTab:Toggle({
+    Title = "Head Turn",
+    Desc = "Silent aim (Kill Aura, Auto Mace, potions, pearls, webs and the rest) turns your head toward the aim without moving your screen. Other players see the head turn and hold.",
+    Default = true,
+    Callback = function(val)
+        K.headOn = val
+        if not val then K.head = nil end
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Head Hold (ticks)",
+    Desc = "How many ticks the head stays on the aim before easing back to where you look.",
+    Step = 1,
+    Value = {Min = 1, Max = 20, Default = 6},
+    Callback = function(val)
+        K.headHold = math.floor(val)
+    end,
+})
+
+SettingsTab:Section({ Title = "Triggerbot" })
+
+SettingsTab:Toggle({
+    Title = "Triggerbot",
+    Desc = "Swings for you when your crosshair is on an enemy inside reach with a clear line. Uses the enlarged hitbox when the Hitbox Expander is on. Needs a weapon in hand and a charged swing.",
+    Default = false,
+    Callback = function(val)
+        K.trigOn = val
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Trigger Delay (ms)",
+    Desc = "How long the crosshair must stay on the enemy before the swing fires.",
+    Step = 10,
+    Value = {Min = 0, Max = 300, Default = 0},
+    Callback = function(val)
+        K.trigDelay = val / 1000
+    end,
+})
+
+SettingsTab:Section({ Title = "Mace Wind Boost" })
+
+SettingsTab:Toggle({
+    Title = "Mace Wind Boost",
+    Desc = "Holding a mace, right click switches to the wind charge, throws it, then returns to the mace. Mouse right click only.",
+    Default = false,
+    Callback = function(val)
+        K.mwcOn = val
+    end,
+})
+
+SettingsTab:Toggle({
+    Title = "Wind Boost Aims Down",
+    Desc = "Silent-aims the wind charge at your feet. Off throws it where you look.",
+    Default = true,
+    Callback = function(val)
+        K.mwcDown = val
+    end,
+})
+
 SettingsTab:Section({ Title = "Elytra Mace" })
 
 SettingsTab:Toggle({
@@ -1724,6 +1834,16 @@ SettingsTab:Slider({
     Value = {Min = 1, Max = 5, Default = 1},
     Callback = function(val)
         K.XBOW_STEP_TICKS = math.floor(val)
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Xbow Fire Wait (ticks)",
+    Desc = "Ticks the fire step waits to appear before the shot goes. It was fixed at 4. 2 is the fast default, raise it if the shot flies before the fire shows.",
+    Step = 1,
+    Value = {Min = 1, Max = 6, Default = 2},
+    Callback = function(val)
+        K.XBOW_FIRE_TICKS = math.floor(val)
     end,
 })
 
@@ -1891,6 +2011,16 @@ MainTab:Toggle({
     Default = false,
     Callback = function(val)
         K.catchLocked = val
+    end,
+})
+
+MainTab:Slider({
+    Title = "Catch Gap (ticks)",
+    Desc = "Ticks between the pearl throw and the wind charge throw. 2 matches the old 0.1s gap. Tune this on the live build.",
+    Step = 1,
+    Value = {Min = 2, Max = 6, Default = 2},
+    Callback = function(val)
+        K.catchTicks = math.floor(val)
     end,
 })
 
@@ -3162,6 +3292,7 @@ PotionTab:Button({
 
 K.XBOW_REACH = 4.5
 K.XBOW_STEP_TICKS = 1
+K.XBOW_FIRE_TICKS = 2
 local xbowJob = nil
 
 local function hotbarKindSlot(kind)
@@ -3396,7 +3527,7 @@ local function onXbowTick(state)
         job.idx = job.idx + 1
         job.waited = 0
         -- the fire needs a moment to appear before the shot goes, every other step keeps the delay from the slider
-        job.nextTick = tick + (step.fire and math.max(K.XBOW_STEP_TICKS, 4) or K.XBOW_STEP_TICKS)
+        job.nextTick = tick + (step.fire and math.max(K.XBOW_STEP_TICKS, K.XBOW_FIRE_TICKS) or K.XBOW_STEP_TICKS)
     elseif step.kind == "draw" then
         -- insta cart: normal bow, hold use for K.INSTA_DRAW seconds, release aimed at the cart
         if not job.drawStart then
@@ -3794,49 +3925,109 @@ function AUTO.web(state)
     end
 end
 
--- Pearl Catching | silent aim straight up, throw an ender pearl, then a wind charge about 0.1s later
-K.CATCH_GAP = 0.1
+-- Pearl Catching | silent aim straight up, pearl first, then a wind charge K.catchTicks later.
+-- Tick-exact: the wind charge is selected in the gap tick and thrown on tick (pearl throw + K.catchTicks). Both cooldowns are
+-- checked before the pearl leaves the hand, every throw is checked against its item cooldown and retried, a busy queue waits
+-- instead of cancelling.
+K.catchTicks = 2
+K.CATCH_TIMEOUT = 3
+K.CATCH_RETRIES = 2
 K.catchJob = nil
 
 function K.catchStart()
     if K.catchJob then return end
-    K.catchJob = {phase = 1, at = 0, started = os.clock(), prev = nil}
+    K.catchJob = {stage = "pearl", started = os.clock(), tries = 0, prev = nil, throwTick = 0, windTick = 0}
+end
+
+function K.catchFinish(job, msg)
+    if job.prev and u116_queue then
+        pendingRestoreSlot = job.prev
+        pendingRestoreTick = Controller.tickCount + 1
+    end
+    K.catchJob = nil
+    if msg and K.notifyFn then K.notifyFn("Pearl Catching", msg) end
 end
 
 function AUTO.catch(state)
     local job = K.catchJob
     if not job then return end
-    if not state or not isAlive() or not u116_queue or os.clock() - job.started > 2 then
+    if not state or not isAlive() or not u116_queue then
         K.catchJob = nil
         return
     end
-    if os.clock() < job.at or AUTO.busy() then return end
-    local id = job.phase == 1 and "ender_pearl" or "wind_charge"
-    local slot = AUTO.slotById(id)
-    if not slot then
-        K.catchJob = nil
-        if K.notifyFn then K.notifyFn("Pearl Catching", "Hotbar needs ender_pearl and wind_charge") end
+    if os.clock() - job.started > K.CATCH_TIMEOUT then
+        K.catchFinish(job, "Timed out, sequence cancelled")
         return
     end
-    if (Hands.cooldownFraction(id) or 0) > 0 then
-        K.catchJob = nil
-        if K.notifyFn then K.notifyFn("Pearl Catching", id .. " is on cooldown") end
+    local tick = Controller.tickCount
+    local pearlSlot = AUTO.slotById("ender_pearl")
+    local windSlot = AUTO.slotById("wind_charge")
+    if not pearlSlot or not windSlot then
+        K.catchFinish(job, "Hotbar needs ender_pearl and wind_charge")
         return
     end
-    local prev = Hands.inv.selected
-    if job.phase == 1 then job.prev = prev end
-    if prev ~= slot then u116_queue.select = slot end
-    silentLook(Controller.yaw, math.rad(89))
-    u116_queue.uses = u116_queue.uses + 1
-    if job.phase == 1 then
-        job.phase = 2
-        job.at = os.clock() + K.CATCH_GAP
-    else
-        if job.prev and job.prev ~= slot then
-            pendingRestoreSlot = job.prev
-            pendingRestoreTick = Controller.tickCount + 1
+
+    if job.stage == "pearl" then
+        if job.prev == nil then
+            if (Hands.cooldownFraction("ender_pearl") or 0) > 0 or (Hands.cooldownFraction("wind_charge") or 0) > 0 then
+                K.catchFinish(job, "ender_pearl or wind_charge is on cooldown")
+                return
+            end
+            job.prev = Hands.inv.selected
         end
-        K.catchJob = nil
+        if AUTO.busy() then return end
+        if Hands.inv.selected ~= pearlSlot then
+            u116_queue.select = pearlSlot
+            return
+        end
+        silentLook(Controller.yaw, math.rad(89))
+        u116_queue.uses = u116_queue.uses + 1
+        job.throwTick = tick
+        job.stage = "pearlCheck"
+    end
+
+    if job.stage == "pearlCheck" then
+        if tick <= job.throwTick then return end
+        if (Hands.cooldownFraction("ender_pearl") or 0) > 0 then
+            job.tries = 0
+            job.stage = "wind"
+        else
+            job.tries = job.tries + 1
+            if job.tries > K.CATCH_RETRIES then
+                K.catchFinish(job, "Pearl throw did not register")
+                return
+            end
+            job.stage = "pearl"
+            return
+        end
+    end
+
+    if job.stage == "wind" then
+        if AUTO.busy() then return end
+        if Hands.inv.selected ~= windSlot then
+            u116_queue.select = windSlot
+            return
+        end
+        if tick < job.throwTick + K.catchTicks then return end
+        silentLook(Controller.yaw, math.rad(89))
+        u116_queue.uses = u116_queue.uses + 1
+        job.windTick = tick
+        job.stage = "windCheck"
+        return
+    end
+
+    if job.stage == "windCheck" then
+        if tick <= job.windTick then return end
+        if (Hands.cooldownFraction("wind_charge") or 0) > 0 then
+            K.catchFinish(job, nil)
+            return
+        end
+        job.tries = job.tries + 1
+        if job.tries > K.CATCH_RETRIES then
+            K.catchFinish(job, "Wind charge throw did not register")
+            return
+        end
+        job.stage = "wind"
     end
 end
 
@@ -4166,6 +4357,922 @@ end
 table.insert(Controller.beforeTick, 9, AURA.tick)
 table.insert(Controller.beforeTick, 1, K.hitboxAssist)
 
+-- Triggerbot | queues your swing when the crosshair is on a target inside reach with a clear line. With the Hitbox Expander on
+-- it fires on the enlarged box and hitboxAssist (next in the tick order) silent-aims the swing onto the real body.
+K.trigOn = false
+K.trigDelay = 0
+K.trigSince = nil
+
+function K.triggerPick(eye, look, reach, grow)
+    local best, bestD = nil, reach
+    for _, t in ipairs(World.targets()) do
+        local d = World.rayBox(eye, look, t.feet, t.height, grow, t.width)
+        if d and d <= bestD then
+            local wall = World.blockRay(eye, look, d, {"Solid"})
+            if not wall or wall.dist >= d then best, bestD = t, d end
+        end
+    end
+    return best
+end
+
+function K.triggerTick(state)
+    if not K.trigOn or not state or not isAlive() or not u116_queue then
+        K.trigSince = nil
+        return
+    end
+    if AUTO.busy() or lastMaceSmashTick == Controller.tickCount or Hands.using then return end
+    local held = Hands.held()
+    local def = held and Items.def(held)
+    local weapon = def and (def.kind == "sword" or def.kind == "axe" or def.kind == "spear" or def.kind == "mace" or def.kind == "trident")
+    if not weapon then
+        K.trigSince = nil
+        return
+    end
+    local eye = Controller.eye()
+    if not eye then return end
+    local reach = K.reach((def.kind == "spear" and def.maxReach) or Config.REACH)
+    local grow = K.hitboxOn and math.min(K.hitboxSize, 1.25) or 0
+    local look = Controller.look()
+    local target = K.triggerPick(eye, look, reach, grow)
+    if not target then
+        K.trigSince = nil
+        return
+    end
+    local now = os.clock()
+    K.trigSince = K.trigSince or now
+    if now - K.trigSince < K.trigDelay then return end
+    if Hands.strength(0) < 0.95 then return end
+    u116_queue.attacks = 1
+    if u224_targets then
+        table.clear(u224_targets)
+        table.insert(u224_targets, {look = look, target = target})
+    end
+end
+
+table.insert(Controller.beforeTick, 1, K.triggerTick)
+
+-- Mace Wind Boost | holding a mace, a right click switches to wind_charge, throws it, then returns to the mace.
+-- Mouse only: MouseButton2 through UserInputService. K.mwcRespectGP stays false because the game may sink its own
+-- clicks; set it true if clicks on the menu fire the boost.
+K.mwcOn = false
+K.mwcDown = true
+K.mwcRespectGP = false
+K.mwcPending = nil
+K.mwcLast = -100
+
+function K.mwcHeldIsMace()
+    local held = Hands.held()
+    local def = held and Items.def(held)
+    return def ~= nil and def.kind == "mace"
+end
+
+track(K.UIS.InputBegan:Connect(function(input, gp)
+    if not K.mwcOn or input.UserInputType ~= Enum.UserInputType.MouseButton2 then return end
+    if gp and K.mwcRespectGP then return end
+    if K.UIS:GetFocusedTextBox() then return end
+    if not K.mwcHeldIsMace() then return end
+    K.mwcPending = os.clock()
+end))
+
+function K.mwcTick(state)
+    if not K.mwcPending then return end
+    if not K.mwcOn or not state or not isAlive() or not u116_queue or os.clock() - K.mwcPending > 0.25 then
+        K.mwcPending = nil
+        return
+    end
+    if AUTO.busy() then return end
+    local tick = Controller.tickCount
+    if tick - K.mwcLast < 4 then
+        K.mwcPending = nil
+        return
+    end
+    local slot = AUTO.slotById("wind_charge")
+    if not slot then
+        K.mwcPending = nil
+        if K.notifyFn then K.notifyFn("Mace Wind Boost", "Hotbar needs wind_charge") end
+        return
+    end
+    if (Hands.cooldownFraction("wind_charge") or 0) > 0 then
+        K.mwcPending = nil
+        return
+    end
+    local prev = Hands.inv.selected
+    if prev ~= slot then u116_queue.select = slot end
+    silentLook(Controller.yaw, K.mwcDown and -math.rad(89) or Controller.pitch)
+    u116_queue.uses = u116_queue.uses + 1
+    pendingRestoreSlot = prev
+    pendingRestoreTick = tick + 1
+    K.mwcLast = tick
+    K.mwcPending = nil
+end
+
+table.insert(Controller.beforeTick, 9, K.mwcTick)
+
+-- Whitelist | names in K.WL are dropped from World.targets, so Kill Aura, Auto Mace, Elytra Mace, Elytra Spear, Trident Smash,
+-- the Triggerbot and the hitbox assist never see them. Matches the model name or its DisplayName attribute, lower case.
+K.WL = {}
+K.unloaded = false
+K.targetsOrig = World.targets
+K.targetsHook = function(...)
+    local list = K.targetsOrig(...)
+    if K.unloaded or next(K.WL) == nil then return list end
+    local out = {}
+    for _, t in ipairs(list) do
+        local m = t.model
+        local a = m and m.Name:lower() or ""
+        local b = m and tostring(m:GetAttribute("DisplayName") or ""):lower() or ""
+        if not (K.WL[a] or K.WL[b]) then table.insert(out, t) end
+    end
+    return out
+end
+World.targets = K.targetsHook
+
+function K.wlCount()
+    local n = 0
+    for _ in pairs(K.WL) do n = n + 1 end
+    return n
+end
+
+function K.wlToggle(name)
+    name = tostring(name or ""):lower():gsub("^%s+", "")
+    name = name:gsub("%s+$", "")
+    if name == "" then return end
+    if K.WL[name] then
+        K.WL[name] = nil
+        notify("Whitelist", name .. " removed (" .. K.wlCount() .. " listed)")
+    else
+        K.WL[name] = true
+        notify("Whitelist", name .. " added (" .. K.wlCount() .. " listed)")
+    end
+end
+
+CombatTab:Section({ Title = "Whitelist" })
+
+CombatTab:Input({
+    Title = "Whitelist Player",
+    Desc = "Type a player name and press enter to add them. Type it again to remove. Whitelisted players are never targeted.",
+    Placeholder = "player name",
+    Value = "",
+    Callback = function(text)
+        K.wlToggle(text)
+    end,
+})
+
+CombatTab:Button({
+    Title = "Whitelist Player I'm Looking At",
+    Callback = function()
+        local t = getClosestTarget(EL.pickRange, EL.pickCone)
+        if not t or not t.model then
+            notify("Whitelist", "Look at a player first")
+            return
+        end
+        K.WL[t.model.Name:lower()] = true
+        notify("Whitelist", t.model.Name .. " added (" .. K.wlCount() .. " listed)")
+    end,
+})
+
+CombatTab:Button({
+    Title = "Clear Whitelist",
+    Callback = function()
+        K.WL = {}
+        notify("Whitelist", "Cleared")
+    end,
+})
+
+-- Elytra Spear | elytra in to about K.ES_RING blocks from the target, then dive at them with the spear in hand and use held.
+-- After the pass it breaks away back to the ring and goes again until the target is dead or the button is pressed.
+K.ES_RING = 15
+K.ES_BAND = 3
+K.ES_CHARGE_TICKS = 30
+K.ES_CLIMB = 18
+K.esTarget = nil
+K.es = {phase = "launch", lastJump = -100, holding = false, chargeTick = 0, minDist = nil, startY = 0, climbRockets = 0}
+K.esGlow = nil
+
+function K.spearSlot()
+    return (findHotbarSlot(function(it)
+        local def = Items.def(it)
+        return def and def.kind == "spear"
+    end))
+end
+
+function K.esRelease()
+    if K.es.holding then
+        Input.setVirtual("use", false)
+        K.es.holding = false
+    end
+end
+
+function K.esStop(msg)
+    K.esRelease()
+    K.esTarget = nil
+    if K.esGlow then
+        K.esGlow:Destroy()
+        K.esGlow = nil
+    end
+    if K.esBtn then K.esBtn.Text = "ELY SPEAR" end
+    if msg then notify("Elytra Spear", msg) end
+end
+
+function K.esStart()
+    if not isAlive() then return end
+    local target = getClosestTarget(EL.pickRange, EL.pickCone)
+    if not target or not target.model then
+        notify("Elytra Spear", "Look at a player first")
+        return
+    end
+    local missing = {}
+    if not K.spearSlot() then table.insert(missing, "spear (hotbar)") end
+    if not getFireworkSlot() then table.insert(missing, "fireworks (hotbar)") end
+    local worn = Hands.inv.armor and Hands.inv.armor.chest
+    if not (worn and worn.id == "elytra") and not findAnySlot(function(it) return it.id == "elytra" end) then
+        table.insert(missing, "elytra")
+    end
+    if #missing > 0 then
+        notify("Elytra Spear", "Missing: " .. table.concat(missing, ", "))
+        return
+    end
+    K.esStop(nil)
+    K.esTarget = target.id
+    K.es = {phase = "launch", lastJump = -100, holding = false, chargeTick = 0, minDist = nil, startY = 0, climbRockets = 0}
+    local glow = Instance.new("Highlight")
+    glow.Name = "ManeEsGlow"
+    glow.Adornee = target.model
+    glow.FillColor = Color3.fromRGB(80, 160, 255)
+    glow.FillTransparency = 0.45
+    glow.OutlineColor = Color3.fromRGB(255, 255, 255)
+    glow.OutlineTransparency = 0
+    glow.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    glow.Parent = target.model
+    K.esGlow = glow
+    if K.esBtn then K.esBtn.Text = "SPEAR: ON" end
+end
+
+function K.esToggle()
+    if K.esTarget then K.esStop(nil) else K.esStart() end
+end
+
+function K.esTick(state)
+    if not K.esTarget then return end
+    if not state or not isAlive() or not u116_queue then
+        K.esStop(nil)
+        return
+    end
+    local target = findTargetById(K.esTarget)
+    if not target then
+        K.esStop("Target down")
+        return
+    end
+    local spearSlot = K.spearSlot()
+    if not spearSlot then
+        K.esStop("The spear left the hotbar")
+        return
+    end
+    local es = K.es
+    local tick = Controller.tickCount
+    local dx, dz = target.feet.X - state.pos.X, target.feet.Z - state.pos.Z
+    local height = state.pos.Y - target.feet.Y
+    local dist3 = math.sqrt(dx * dx + dz * dz + height * height)
+    local headYaw = math.atan2(-dx, -dz)
+    local aimYaw, aimPitch = headYaw, 0
+    local eye = Controller.eye()
+    if eye then
+        local _, ay, ap = getBestAimPointAndAngles(eye, target)
+        aimYaw, aimPitch = ay, ap
+    end
+    local chest = Hands.inv.armor and Hands.inv.armor.chest
+    local wearing = chest ~= nil and chest.id == "elytra"
+    local rocketActive = (state.rocketTicks or 0) > 0
+
+    if es.phase == "launch" then
+        K.esRelease()
+        if not wearing then
+            if not state.gliding then swapChestArmor(true, false) end
+            return
+        end
+        chainLook(headYaw, math.rad(70))
+        if state.gliding then
+            es.phase = "climb"
+            es.startY = state.pos.Y
+            es.climbRockets = 0
+            return
+        end
+        if tick - es.lastJump >= 6 then
+            pulseJump()
+            es.lastJump = tick
+        end
+        return
+    end
+
+    if not state.gliding or not wearing then
+        K.esRelease()
+        es.phase = "launch"
+        return
+    end
+
+    if es.phase == "climb" then
+        chainLook(headYaw, math.rad(55))
+        if not rocketActive and es.climbRockets < 3 and tick - EL.lastFirework >= 8 then
+            if chainFire(tick) then es.climbRockets = es.climbRockets + 1 end
+        end
+        if state.pos.Y - es.startY >= K.ES_CLIMB or (es.climbRockets >= 3 and not rocketActive) then
+            es.phase = "ring"
+        end
+        return
+    end
+
+    if es.phase == "ring" then
+        K.esRelease()
+        local lo, hi = K.ES_RING - K.ES_BAND, K.ES_RING + K.ES_BAND
+        if dist3 >= lo and dist3 <= hi then
+            es.phase = "charge"
+            es.chargeTick = tick
+            es.minDist = nil
+            return
+        end
+        local away = dist3 < lo
+        chainLook(away and (headYaw + math.pi) or aimYaw, away and math.rad(15) or aimPitch)
+        if not rocketActive and tick - EL.lastFirework >= 8 then chainFire(tick) end
+        return
+    end
+
+    -- charge: spear in hand, use held, aimed at the target
+    chainLook(aimYaw, aimPitch)
+    if pendingRestoreSlot ~= nil or AUTO.busy() then return end
+    if Hands.inv.selected ~= spearSlot then
+        u116_queue.select = spearSlot
+        return
+    end
+    Input.setVirtual("use", true)
+    es.holding = true
+    es.minDist = math.min(es.minDist or dist3, dist3)
+    if tick - es.chargeTick >= K.ES_CHARGE_TICKS or dist3 > es.minDist + 6 then
+        K.esRelease()
+        es.phase = "ring"
+    end
+end
+
+table.insert(Controller.beforeTick, 3, K.esTick)
+
+K.esGui, K.esBtn = makeFloatBtn("ELY SPEAR", K.esToggle, -260)
+K.esGui.Enabled = false
+K.esBtn.TextSize = 11
+
+CombatTab:Section({ Title = "Elytra Spear" })
+
+CombatTab:Toggle({
+    Title = "Elytra Spear Button",
+    Desc = "Shows the floating ELY SPEAR button. Look at a player and tap it: elytra to about 15 blocks out, then dive at them with the spear and use held, again and again until they die.",
+    Default = false,
+    Callback = function(val)
+        if K.esGui then K.esGui.Enabled = val end
+        if not val then K.esStop(nil) end
+    end,
+})
+
+SettingsTab:Section({ Title = "Elytra Spear" })
+
+SettingsTab:Slider({
+    Title = "Spear Ring Distance",
+    Desc = "Blocks from the target where each dive starts. The band is plus or minus 3 around it.",
+    Step = 1,
+    Value = {Min = 8, Max = 30, Default = 15},
+    Callback = function(val)
+        K.ES_RING = math.floor(val)
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Spear Charge Ticks",
+    Desc = "Longest a dive holds use before it breaks away and goes round again.",
+    Step = 1,
+    Value = {Min = 10, Max = 60, Default = 30},
+    Callback = function(val)
+        K.ES_CHARGE_TICKS = math.floor(val)
+    end,
+})
+
+-- Trident Smash | riptide trident straight up, riptide again aimed down at the target, then the mace smash (Auto Mace logic
+-- runs while this is on). Loops until the target dies or the button is pressed. Riptide works anywhere on this build
+-- (Config riptideWater is false). Charge and peak values are uncalibrated.
+K.TRI_CHARGE_TICKS = 12
+K.TRI_PEAK_VEL = 0.2
+K.triTargetId = nil
+K.tri = {phase = "up", holding = false, holdTick = 0, phaseTick = 0, launched = false, tries = 0, mark = nil}
+K.triGlow = nil
+
+function K.tridentSlot()
+    return (findHotbarSlot(function(it)
+        local def = Items.def(it)
+        return def and def.kind == "trident"
+    end))
+end
+
+function K.triRelease()
+    if K.tri.holding then
+        Input.setVirtual("use", false)
+        K.tri.holding = false
+    end
+end
+
+function K.triStop(msg)
+    K.triRelease()
+    K.triTargetId = nil
+    if K.triGlow then
+        K.triGlow:Destroy()
+        K.triGlow = nil
+    end
+    if K.triBtn then K.triBtn.Text = "TRI SMASH" end
+    if msg then notify("Trident Smash", msg) end
+end
+
+function K.triStart()
+    if not isAlive() then return end
+    local target = getClosestTarget(EL.pickRange, EL.pickCone)
+    if not target or not target.model then
+        notify("Trident Smash", "Look at a player first")
+        return
+    end
+    local missing = {}
+    if not K.tridentSlot() then table.insert(missing, "trident (hotbar)") end
+    if getBestMaceSlot(0) == nil then table.insert(missing, "mace (hotbar)") end
+    if #missing > 0 then
+        notify("Trident Smash", "Missing: " .. table.concat(missing, ", "))
+        return
+    end
+    K.triStop(nil)
+    K.triTargetId = target.id
+    K.tri = {phase = "up", holding = false, holdTick = 0, phaseTick = 0, launched = false, tries = 0, mark = lastMaceSmashTick}
+    local glow = Instance.new("Highlight")
+    glow.Name = "ManeTriGlow"
+    glow.Adornee = target.model
+    glow.FillColor = Color3.fromRGB(60, 220, 200)
+    glow.FillTransparency = 0.45
+    glow.OutlineColor = Color3.fromRGB(255, 255, 255)
+    glow.OutlineTransparency = 0
+    glow.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    glow.Parent = target.model
+    K.triGlow = glow
+    if K.triBtn then K.triBtn.Text = "TRI: ON" end
+end
+
+function K.triToggle()
+    if K.triTargetId then K.triStop(nil) else K.triStart() end
+end
+
+-- hold use on the trident for K.TRI_CHARGE_TICKS then release; true once released
+function K.triHoldRelease(tick, tSlot)
+    local tri = K.tri
+    if not tri.holding then
+        if Hands.inv.selected ~= tSlot then
+            if not AUTO.busy() then u116_queue.select = tSlot end
+            return false
+        end
+        Input.setVirtual("use", true)
+        tri.holding = true
+        tri.holdTick = tick
+        return false
+    end
+    if tick - tri.holdTick >= K.TRI_CHARGE_TICKS then
+        Input.setVirtual("use", false)
+        tri.holding = false
+        return true
+    end
+    return false
+end
+
+function K.triTick(state)
+    if not K.triTargetId then return end
+    if not state or not isAlive() or not u116_queue then
+        K.triStop(nil)
+        return
+    end
+    local target = findTargetById(K.triTargetId)
+    if not target then
+        K.triStop("Target down")
+        return
+    end
+    local tSlot = K.tridentSlot()
+    if not tSlot then
+        K.triStop("The trident left the hotbar")
+        return
+    end
+    local tri = K.tri
+    local tick = Controller.tickCount
+    local dx, dz = target.feet.X - state.pos.X, target.feet.Z - state.pos.Z
+    local headYaw = math.atan2(-dx, -dz)
+    local aimYaw, aimPitch = headYaw, 0
+    local eye = Controller.eye()
+    if eye then
+        local _, ay, ap = getBestAimPointAndAngles(eye, target)
+        aimYaw, aimPitch = ay, ap
+    end
+
+    -- a smash just landed: reset the cycle
+    if tri.mark ~= lastMaceSmashTick then
+        tri.mark = lastMaceSmashTick
+        K.triRelease()
+        tri.phase, tri.launched, tri.tries = "up", false, 0
+        return
+    end
+    if tick - lastMaceSmashTick < 4 then return end
+
+    if tri.phase == "up" then
+        chainLook(headYaw, math.rad(75))
+        if K.triHoldRelease(tick, tSlot) then
+            tri.phase = "rise"
+            tri.phaseTick = tick
+            tri.launched = false
+        end
+        return
+    end
+
+    if tri.phase == "rise" then
+        chainLook(headYaw, math.rad(75))
+        if (state.spinTicks or 0) > 0 or state.vel.Y > 0.5 then tri.launched = true end
+        if tri.launched and state.vel.Y <= K.TRI_PEAK_VEL then
+            tri.phase = "peak"
+            tri.phaseTick = tick
+            return
+        end
+        if tick - tri.phaseTick > 40 then
+            tri.tries = tri.tries + 1
+            if tri.tries >= 3 then
+                K.triStop("The riptide launch did not register")
+                return
+            end
+            tri.phase = "up"
+        end
+        return
+    end
+
+    if tri.phase == "peak" then
+        chainLook(aimYaw, aimPitch)
+        if K.triHoldRelease(tick, tSlot) then
+            tri.phase = "dive"
+            tri.phaseTick = tick
+        end
+        return
+    end
+
+    -- dive: keep the aim on the target, the mace logic picks the mace and swings once the target is in reach
+    chainLook(aimYaw, aimPitch)
+    if state.onGround and tick - tri.phaseTick > 10 then
+        tri.phase, tri.launched = "up", false
+    end
+end
+
+table.insert(Controller.beforeTick, 3, K.triTick)
+
+K.triGui, K.triBtn = makeFloatBtn("TRI SMASH", K.triToggle, -510)
+K.triGui.Enabled = false
+K.triBtn.TextSize = 11
+
+CombatTab:Section({ Title = "Trident Smash" })
+
+CombatTab:Toggle({
+    Title = "Trident Smash Button",
+    Desc = "Shows the floating TRI SMASH button. Look at a player and tap it: riptide trident up, riptide again down at them, then the mace smash. Repeats until they die.",
+    Default = false,
+    Callback = function(val)
+        if K.triGui then K.triGui.Enabled = val end
+        if not val then K.triStop(nil) end
+    end,
+})
+
+SettingsTab:Section({ Title = "Trident Smash" })
+
+SettingsTab:Slider({
+    Title = "Trident Charge Ticks",
+    Desc = "Ticks use is held on the trident before each release. Uncalibrated: raise it if the riptide does not fire.",
+    Step = 1,
+    Value = {Min = 6, Max = 30, Default = 12},
+    Callback = function(val)
+        K.TRI_CHARGE_TICKS = math.floor(val)
+    end,
+})
+
+-- Armor HUD | moves the game's own ArmorStatus frame (the durability numbers) into a gui of its own, so it stays up
+-- even with the rest of the HUD hidden. Turning it off puts the frame back where it was.
+K.armorOn = false
+K.armorFrame = nil
+K.armorHome = nil
+K.armorGui = nil
+
+function K.armorApply()
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return end
+    if K.armorOn then
+        local frame = K.armorFrame
+        if not frame or not frame.Parent then
+            K.armorFrame, K.armorHome = nil, nil
+            frame = pg:FindFirstChild("ArmorStatus", true)
+        end
+        if not frame then return end
+        if not K.armorGui or not K.armorGui.Parent then
+            K.armorGui = Instance.new("ScreenGui")
+            K.armorGui.Name = "ManeArmorHud"
+            K.armorGui.ResetOnSpawn = false
+            K.armorGui.DisplayOrder = 50
+            K.armorGui.Parent = pg
+        end
+        if frame.Parent ~= K.armorGui then
+            if not K.armorHome then
+                K.armorHome = {parent = frame.Parent, pos = frame.Position, anchor = frame.AnchorPoint}
+            end
+            K.armorFrame = frame
+            frame.AnchorPoint = Vector2.new(1, 0)
+            frame.Position = UDim2.new(1, -12, 0, 12)
+            frame.Parent = K.armorGui
+        end
+    elseif K.armorFrame and K.armorHome then
+        local frame, home = K.armorFrame, K.armorHome
+        if frame.Parent and home.parent and home.parent.Parent then
+            frame.AnchorPoint = home.anchor
+            frame.Position = home.pos
+            frame.Parent = home.parent
+        end
+        K.armorFrame, K.armorHome = nil, nil
+    end
+end
+
+-- Kill effects | the game's own KillEffects.play, run locally when your kill lands ("killed" event), so only you see it
+K.kfxOn = false
+K.kfxName = "lightning"
+K.kfxEffects = {"lightning", "rainbow_burst", "soul_pyre", "gust_tornado", "sculk_shriek", "ender_rift", "meteor", "dragon_breath", "amethyst"}
+K.kfxSeen = {}
+
+function K.kfxPlay(effect, studPos, id, model)
+    local ok, KF = pcall(resolveModule, Client, "Effects.KillEffects")
+    if not ok or type(KF) ~= "table" or not KF.play then return end
+    if model and not model.Parent then model = nil end
+    pcall(KF.play, effect, studPos, id, model)
+end
+
+function K.kfxTick(state)
+    if K.unloaded or not K.kfxOn then return end
+    for _, t in ipairs(K.targetsOrig()) do
+        local m = t.model
+        if m then
+            local rec = {feet = t.feet, height = t.height, id = t.id, model = m, t = Controller.tickCount}
+            K.kfxSeen[m.Name:lower()] = rec
+            local dn = m:GetAttribute("DisplayName")
+            if dn then K.kfxSeen[tostring(dn):lower()] = rec end
+        end
+    end
+end
+
+table.insert(Controller.beforeTick, 9, K.kfxTick)
+
+Net.on("killed", function(p)
+    if K.unloaded or not K.kfxOn or type(p) ~= "table" then return end
+    local rec = K.kfxSeen[tostring(p.victim or ""):lower()]
+    if not rec then
+        local me = Controller.state and Controller.state.pos
+        local newest = -1
+        for _, r in pairs(K.kfxSeen) do
+            if r.t > newest and me and (r.feet - me).Magnitude < 20 then rec, newest = r, r.t end
+        end
+    end
+    if not rec then return end
+    K.kfxPlay(K.kfxName, (rec.feet + Vector3.new(0, rec.height * 0.5, 0)) * Config.BLOCK, rec.id, rec.model)
+end)
+
+-- Weapon skins | sets the WSkins attribute the game's WeaponSkinFX reads from your character. The attribute is local to your
+-- client, so only you see it. Re-applied twice a second in case the server writes it back.
+K.wskinOn = false
+K.wskinWeapons = "none"
+K.wskinArmor = "none"
+K.wskinSaved = false
+K.wskinOrig = nil
+
+function K.wskinApply()
+    local char = LP.Character
+    if not char then return end
+    if K.wskinOn and (K.wskinWeapons ~= "none" or K.wskinArmor ~= "none") then
+        if not K.wskinSaved then
+            K.wskinOrig = char:GetAttribute("WSkins")
+            K.wskinSaved = true
+        end
+        local set = {}
+        if K.wskinWeapons ~= "none" then
+            for _, kind in ipairs({"sword", "axe", "spear", "mace"}) do set[kind] = K.wskinWeapons end
+        end
+        if K.wskinArmor ~= "none" then
+            set.armor = K.wskinArmor
+            set.elytra = K.wskinArmor
+        end
+        local json = game:GetService("HttpService"):JSONEncode(set)
+        if char:GetAttribute("WSkins") ~= json then char:SetAttribute("WSkins", json) end
+    elseif K.wskinSaved then
+        char:SetAttribute("WSkins", K.wskinOrig)
+        K.wskinSaved = false
+    end
+end
+
+-- Skin changer | puts a texture on your Skin_ mesh parts and sets the Skin attribute the first person arm reads. Client only.
+K.skinOn = false
+K.skinTex = nil
+K.skinAttr = nil
+K.skinSlim = false
+K.skinStore = setmetatable({}, {__mode = "k"})
+K.skinAttrSaved = false
+K.skinAttrOrig = nil
+K.skinSlimOrig = nil
+
+function K.skinRestore(char)
+    for part, saved in pairs(K.skinStore) do
+        if part.Parent then
+            part.TextureID = saved.tid
+            if saved.sa and not saved.sa.Parent then saved.sa.Parent = part end
+        end
+        K.skinStore[part] = nil
+    end
+    if K.skinAttrSaved and char then
+        char:SetAttribute("Skin", K.skinAttrOrig)
+        char:SetAttribute("SkinSlim", K.skinSlimOrig)
+    end
+    K.skinAttrSaved = false
+end
+
+function K.skinApply()
+    local char = LP.Character
+    if not char then return end
+    if not (K.skinOn and K.skinTex) then
+        if next(K.skinStore) ~= nil or K.skinAttrSaved then K.skinRestore(char) end
+        return
+    end
+    if K.skinAttr then
+        if not K.skinAttrSaved then
+            K.skinAttrOrig = char:GetAttribute("Skin")
+            K.skinSlimOrig = char:GetAttribute("SkinSlim")
+            K.skinAttrSaved = true
+        end
+        if char:GetAttribute("Skin") ~= K.skinAttr then char:SetAttribute("Skin", K.skinAttr) end
+        if char:GetAttribute("SkinSlim") ~= K.skinSlim then char:SetAttribute("SkinSlim", K.skinSlim) end
+    end
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("MeshPart") and d.Name:match("^Skin_") then
+            local saved = K.skinStore[d]
+            if not saved then
+                saved = {tid = d.TextureID}
+                K.skinStore[d] = saved
+            end
+            local sa = d:FindFirstChildOfClass("SurfaceAppearance")
+            if sa then
+                saved.sa = sa
+                sa.Parent = nil
+            end
+            if d.TextureID ~= K.skinTex then d.TextureID = K.skinTex end
+        end
+    end
+end
+
+function K.slowTick()
+    K.wskinApply()
+    K.skinApply()
+    if K.armorOn or K.armorFrame then K.armorApply() end
+end
+
+task.spawn(function()
+    while not K.unloaded do
+        pcall(K.slowTick)
+        task.wait(0.5)
+    end
+end)
+
+VisualTab:Section({ Title = "Armor HUD" })
+
+VisualTab:Toggle({
+    Title = "Armor HUD",
+    Desc = "Keeps the armor durability HUD on screen even when the rest of the HUD is hidden.",
+    Default = false,
+    Callback = function(val)
+        K.armorOn = val
+        pcall(K.armorApply)
+    end,
+})
+
+VisualTab:Section({ Title = "Kill Effects (only you see them)" })
+
+VisualTab:Toggle({
+    Title = "Kill Effects",
+    Desc = "Plays the chosen game kill effect on the spot where your kill lands. Local only.",
+    Default = false,
+    Callback = function(val)
+        K.kfxOn = val
+    end,
+})
+
+VisualTab:Dropdown({
+    Title = "Kill Effect",
+    Desc = "lightning, rainbow_burst, soul_pyre, gust_tornado, sculk_shriek, ender_rift, meteor, dragon_breath or amethyst.",
+    Values = K.kfxEffects,
+    Value = "lightning",
+    Callback = function(val)
+        if type(val) == "string" then K.kfxName = val end
+    end,
+})
+
+VisualTab:Button({
+    Title = "Preview Kill Effect",
+    Callback = function()
+        local eye = Controller.eye()
+        if not eye then return end
+        local pos = eye + Controller.look() * 6 - Vector3.new(0, 1.5, 0)
+        K.kfxPlay(K.kfxName, pos * Config.BLOCK, nil, nil)
+    end,
+})
+
+VisualTab:Section({ Title = "Weapon Skins (only you see them)" })
+
+VisualTab:Toggle({
+    Title = "Weapon Skins",
+    Desc = "Shows the chosen weapon and armor skin sets on your own gear. Local only.",
+    Default = false,
+    Callback = function(val)
+        K.wskinOn = val
+        pcall(K.wskinApply)
+    end,
+})
+
+VisualTab:Dropdown({
+    Title = "Weapon Skin Set",
+    Desc = "Sword, axe, spear and mace.",
+    Values = {"none", "frost", "inferno", "void", "celestial"},
+    Value = "none",
+    Callback = function(val)
+        if type(val) == "string" then K.wskinWeapons = val end
+    end,
+})
+
+VisualTab:Dropdown({
+    Title = "Armor + Elytra Skin Set",
+    Desc = "Armor and elytra.",
+    Values = {"none", "frost", "inferno", "void", "celestial"},
+    Value = "none",
+    Callback = function(val)
+        if type(val) == "string" then K.wskinArmor = val end
+    end,
+})
+
+VisualTab:Section({ Title = "Skin Changer (only you see it)" })
+
+K.skinNames = {}
+K.skinData = nil
+do
+    local okSk, SkinsMod = pcall(resolveModule, Shared, "Data.Cosmetics.Skins")
+    if okSk and type(SkinsMod) == "table" then
+        K.skinData = SkinsMod
+        for name, v in pairs(SkinsMod) do
+            if type(v) == "table" and v.tex then table.insert(K.skinNames, name) end
+        end
+        table.sort(K.skinNames, function(a, b) return a:lower() < b:lower() end)
+    end
+end
+
+VisualTab:Toggle({
+    Title = "Skin Changer",
+    Desc = "Wears the skin picked below (or the custom texture). Local only.",
+    Default = false,
+    Callback = function(val)
+        K.skinOn = val
+        pcall(K.skinApply)
+    end,
+})
+
+if #K.skinNames > 0 then
+    VisualTab:Dropdown({
+        Title = "Skin",
+        Desc = "Every skin the game ships.",
+        Values = K.skinNames,
+        Value = K.skinNames[1],
+        Callback = function(val)
+            local v = K.skinData and K.skinData[val]
+            if type(v) == "table" and v.tex then
+                K.skinTex = v.tex
+                K.skinAttr = val
+                K.skinSlim = v.slim == true
+            end
+        end,
+    })
+end
+
+VisualTab:Input({
+    Title = "Custom Skin Texture ID",
+    Desc = "Any Roblox image asset id for a 64x64 skin texture. Overrides the skin picked above.",
+    Placeholder = "rbxassetid://123456789",
+    Value = "",
+    Callback = function(text)
+        local digits = tostring(text or ""):match("%d+")
+        if digits then
+            K.skinTex = "rbxassetid://" .. digits
+            K.skinAttr = nil
+        end
+    end,
+})
+
+
 function MINI.stackAt(n)
     if n <= 9 then return Hands.inv.hotbar[n] end
     return Hands.inv.inventory[n - 10]
@@ -4414,12 +5521,28 @@ track(RunService.RenderStepped:Connect(function()
 end))
 
 unloadManeClient = function()
+    K.unloaded = true
+    if World.targets == K.targetsHook then World.targets = K.targetsOrig end
+    if K.esStop then K.esStop(nil) end
+    if K.triStop then K.triStop(nil) end
+    K.armorOn = false
+    pcall(K.armorApply)
+    K.wskinOn = false
+    pcall(K.wskinApply)
+    K.skinOn = false
+    pcall(K.skinApply)
+    if K.armorGui then K.armorGui:Destroy() end
+    if K.esGui then K.esGui:Destroy() end
+    if K.triGui then K.triGui:Destroy() end
+    K.headDead = true
+    K.head = nil
+    if Net.state == K.netStateHook then Net.state = K.netStateOrig end
     if K.autosaveSave then pcall(K.autosaveSave) end
     for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
