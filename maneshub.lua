@@ -1455,7 +1455,7 @@ local function makeFloatBtn(text, callback, xOffset, lockFn)
         end
     end)
     K.floatReg = K.floatReg or {}
-    K.floatReg[text] = {gui = gui, btn = btn}
+    K.floatReg[text] = {gui = gui, btn = btn, def = btn.Position}
     return gui, btn
 end
 
@@ -4811,9 +4811,27 @@ K.btnHidden = false
 K.btnSaved = {}
 
 function K.allBtnGuis()
-    local list = {lungeGui, elyGui, xbowGui, potionFloatGui, espGui, K.miniGui, K.webGui, K.catchGui, K.instaGui, K.esGui, K.triGui}
+    local list = {potionFloatGui}
+    for _, reg in pairs(K.floatReg) do table.insert(list, reg.gui) end
     for _, kb in ipairs(keybindData) do table.insert(list, kb.gui) end
     return list
+end
+
+-- puts every floating button back at the spot it was created at. Locks and on/off states are left alone.
+function K.btnResetPositions()
+    for _, reg in pairs(K.floatReg) do
+        if reg.def and reg.btn then reg.btn.Position = reg.def end
+    end
+    potionFloatBtn.Position = UDim2.new(1, -260, 0.5, 0)
+    for _, kb in ipairs(keybindData) do
+        kb.posXS, kb.posXO, kb.posYS, kb.posYO = nil, nil, nil, nil
+        if kb.gui then
+            local b = kb.gui:FindFirstChildOfClass("TextButton")
+            if b then b.Position = UDim2.new(1, -170, 0.5, 0) end
+        end
+    end
+    pcall(persistKeybinds)
+    K.autosaveDirty = true
 end
 
 function K.btnHideSet(on)
@@ -4830,7 +4848,10 @@ function K.btnHideSet(on)
             end
         end
     end
-    if not on then K.btnSaved = {} end
+    if not on then
+        K.btnSaved = {}
+        K.btnResetPositions()
+    end
 end
 
 track(game:GetService("RunService").Heartbeat:Connect(function()
@@ -4847,10 +4868,18 @@ end))
 
 SettingsTab:Toggle({
     Title = "Hide All Buttons",
-    Desc = "Removes every floating button from the screen. Turning it off brings each one back the way it was.",
+    Desc = "Removes every floating button from the screen. Turning it off brings each one back and puts every button at its default spot.",
     Default = false,
     Callback = function(val)
         K.btnHideSet(val)
+    end,
+})
+
+SettingsTab:Button({
+    Title = "Reset All Buttons",
+    Callback = function()
+        K.btnResetPositions()
+        notify("Buttons", "Every button is back at its default spot")
     end,
 })
 
@@ -4885,11 +4914,16 @@ SettingsTab:Slider({
     end,
 })
 
--- Trident Smash | riptide trident straight up, riptide again aimed down at the target, then the mace smash (Auto Mace logic
+-- Trident Smash | riptide trident up and over the target, the second riptide charges while you fly and fires the moment you are
+-- above them (K.TRI_ALIGN blocks across, K.TRI_MINH up), straight down at them, then the mace smash (Auto Mace logic
 -- runs while this is on). Loops until the target dies or the button is pressed. Riptide works anywhere on this build
 -- (Config riptideWater is false). Charge and peak values are uncalibrated.
-K.TRI_CHARGE_TICKS = 12
+K.TRI_CHARGE_TICKS = 10
 K.TRI_PEAK_VEL = 0.2
+K.TRI_ALIGN = 6
+K.TRI_HEIGHT = 14
+K.TRI_MINH = 8
+K.TRI_ALIGN_TICKS = 30
 K.triTargetId = nil
 K.tri = {phase = "up", holding = false, holdTick = 0, phaseTick = 0, launched = false, tries = 0, mark = nil}
 K.triGlow = nil
@@ -4993,6 +5027,8 @@ function K.triTick(state)
     local tri = K.tri
     local tick = Controller.tickCount
     local dx, dz = target.feet.X - state.pos.X, target.feet.Z - state.pos.Z
+    local hdist = math.sqrt(dx * dx + dz * dz)
+    local above = state.pos.Y - target.feet.Y
     local headYaw = math.atan2(-dx, -dz)
     local aimYaw, aimPitch = headYaw, 0
     local eye = Controller.eye()
@@ -5000,6 +5036,8 @@ function K.triTick(state)
         local _, ay, ap = getBestAimPointAndAngles(eye, target)
         aimYaw, aimPitch = ay, ap
     end
+    -- launch aim: up and toward a point K.TRI_HEIGHT above the target, so the first riptide carries you over them
+    local launchPitch = math.clamp(math.atan2(target.feet.Y + K.TRI_HEIGHT - state.pos.Y, math.max(hdist, 4)), math.rad(35), math.rad(80))
 
     -- a smash just landed: reset the cycle
     if tri.mark ~= lastMaceSmashTick then
@@ -5011,37 +5049,49 @@ function K.triTick(state)
     if tick - lastMaceSmashTick < 4 then return end
 
     if tri.phase == "up" then
-        chainLook(headYaw, math.rad(75))
+        chainLook(headYaw, launchPitch)
         if K.triHoldRelease(tick, tSlot) then
-            tri.phase = "rise"
+            tri.phase = "align"
             tri.phaseTick = tick
             tri.launched = false
         end
         return
     end
 
-    if tri.phase == "rise" then
-        chainLook(headYaw, math.rad(75))
-        if (state.spinTicks or 0) > 0 or state.vel.Y > 0.5 then tri.launched = true end
-        if tri.launched and state.vel.Y <= K.TRI_PEAK_VEL then
-            tri.phase = "peak"
-            tri.phaseTick = tick
+    if tri.phase == "align" then
+        if not tri.launched then
+            chainLook(headYaw, launchPitch)
+            if (state.spinTicks or 0) > 0 or state.vel.Y > 0.5 then
+                tri.launched = true
+                tri.phaseTick = tick
+            elseif tick - tri.phaseTick > 25 then
+                tri.tries = tri.tries + 1
+                if tri.tries >= 3 then
+                    K.triStop("The riptide launch did not register")
+                    return
+                end
+                tri.phase = "up"
+            end
             return
         end
-        if tick - tri.phaseTick > 40 then
-            tri.tries = tri.tries + 1
-            if tri.tries >= 3 then
-                K.triStop("The riptide launch did not register")
-                return
-            end
-            tri.phase = "up"
-        end
-        return
-    end
-
-    if tri.phase == "peak" then
+        -- flying: aim at the target, charge the second riptide while you go, release it when you are over them
         chainLook(aimYaw, aimPitch)
-        if K.triHoldRelease(tick, tSlot) then
+        if tri.holding and not Hands.using and tick - tri.holdTick > 3 then
+            Input.setVirtual("use", false)
+            tri.holding = false
+        end
+        if not tri.holding then
+            if Hands.inv.selected == tSlot and not AUTO.busy() then
+                Input.setVirtual("use", true)
+                tri.holding = true
+                tri.holdTick = tick
+            end
+            return
+        end
+        local aligned = hdist <= K.TRI_ALIGN and above >= K.TRI_MINH
+        if (aligned or tick - tri.phaseTick > K.TRI_ALIGN_TICKS) and tick - tri.holdTick >= K.TRI_CHARGE_TICKS then
+            Input.setVirtual("use", false)
+            tri.holding = false
             tri.phase = "dive"
             tri.phaseTick = tick
         end
@@ -5086,12 +5136,163 @@ SettingsTab:Toggle({
 })
 
 SettingsTab:Slider({
-    Title = "Trident Charge Ticks",
-    Desc = "Ticks use is held on the trident before each release. Uncalibrated: raise it if the riptide does not fire.",
+    Title = "Trident Align Radius",
+    Desc = "How close across, in blocks, you must be to the target before the downward riptide fires. You must also be 8 blocks above them.",
     Step = 1,
-    Value = {Min = 6, Max = 30, Default = 12},
+    Value = {Min = 3, Max = 12, Default = 6},
+    Callback = function(val)
+        K.TRI_ALIGN = math.floor(val)
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Trident Charge Ticks",
+    Desc = "Ticks use is held on the trident before each release. Lower is faster. Uncalibrated: raise it if the riptide does not fire.",
+    Step = 1,
+    Value = {Min = 6, Max = 30, Default = 10},
     Callback = function(val)
         K.TRI_CHARGE_TICKS = math.floor(val)
+    end,
+})
+
+-- Fly | the game's own creative flight. Sets your Gamemode attribute to creative on this client and keeps state.flying on, so
+-- the movement code runs flyTick: jump goes up, sneak goes down, sprint doubles the speed. Turning it off puts the attribute back.
+-- Whether the server tolerates the flight is not something the dump can say.
+K.flyOn = false
+K.flyOrig = nil
+K.flySaved = false
+K.flyLocked = false
+
+function K.flySet(on)
+    if on == K.flyOn then return end
+    K.flyOn = on
+    if on then
+        if not K.flySaved then
+            K.flyOrig = LP:GetAttribute("Gamemode")
+            K.flySaved = true
+        end
+        LP:SetAttribute("Gamemode", "creative")
+        if K.boostOn then K.boostSet(false) end
+        if K.flyBtn then K.flyBtn.Text = "FLY: ON" end
+    else
+        if K.flySaved then
+            LP:SetAttribute("Gamemode", K.flyOrig)
+            K.flySaved = false
+        end
+        local st = Controller.state
+        if st then st.flying = false end
+        if K.flyBtn then K.flyBtn.Text = "FLY" end
+    end
+end
+
+function K.flyTick(state)
+    if not K.flyOn or not state or not isAlive() then return end
+    if LP:GetAttribute("Gamemode") ~= "creative" then LP:SetAttribute("Gamemode", "creative") end
+    state.flying = true
+    state.gliding = false
+end
+
+table.insert(Controller.beforeTick, 4, K.flyTick)
+
+-- Elytra Boost | while you glide, rocketTicks is kept topped up, so the firework thrust (up to 1.5 blocks a tick along your look)
+-- never runs out and no firework is used. Jump in the air and it wears the elytra, starts the glide, and after K.boostGround
+-- ticks on the ground it swaps the chestplate back. Steer with the camera.
+K.boostOn = false
+K.boostSwapBack = true
+K.boostLocked = false
+K.boostGround = 0
+K.boostLastJump = -100
+
+function K.boostSet(on)
+    if on == K.boostOn then return end
+    K.boostOn = on
+    K.boostGround = 0
+    if on and K.flyOn then K.flySet(false) end
+    if K.boostBtn then K.boostBtn.Text = on and "BOOST: ON" or "ELY BOOST" end
+end
+
+function K.boostTick(state)
+    if not K.boostOn or K.flyOn or not state or not isAlive() or not u116_queue then return end
+    if elytraTargetId or K.esTarget then return end
+    local tick = Controller.tickCount
+    local chest = Hands.inv.armor and Hands.inv.armor.chest
+    local wearing = chest ~= nil and chest.id == "elytra"
+    if state.onGround then
+        K.boostGround = K.boostGround + 1
+        if wearing and K.boostSwapBack and K.boostGround >= 10 and not state.gliding then
+            swapChestArmor(false, false)
+        end
+        return
+    end
+    K.boostGround = 0
+    if state.gliding then
+        state.rocketTicks = math.max(state.rocketTicks or 0, 2)
+        return
+    end
+    if not wearing then
+        swapChestArmor(true, false)
+        return
+    end
+    if tick - K.boostLastJump >= 8 and state.vel.Y < 0 then
+        pulseJump()
+        K.boostLastJump = tick
+    end
+end
+
+table.insert(Controller.beforeTick, 5, K.boostTick)
+
+K.flyGui, K.flyBtn = makeFloatBtn("FLY", function() K.flySet(not K.flyOn) end, -830, function() return K.flyLocked end)
+K.flyGui.Enabled = false
+K.boostGui, K.boostBtn = makeFloatBtn("ELY BOOST", function() K.boostSet(not K.boostOn) end, -910, function() return K.boostLocked end)
+K.boostGui.Enabled = false
+K.boostBtn.TextSize = 11
+
+SettingsTab:Section({ Title = "Fly and Elytra Boost" })
+
+SettingsTab:Toggle({
+    Title = "Fly Button",
+    Desc = "Shows the floating FLY button. On: free flight, jump goes up, sneak goes down, sprint is faster.",
+    Default = false,
+    Callback = function(val)
+        K.flyGui.Enabled = val
+        if not val then K.flySet(false) end
+    end,
+})
+
+SettingsTab:Toggle({
+    Title = "Lock Fly Button",
+    Desc = "Stops the FLY button from being dragged.",
+    Default = false,
+    Callback = function(val)
+        K.flyLocked = val
+    end,
+})
+
+SettingsTab:Toggle({
+    Title = "Elytra Boost Button",
+    Desc = "Shows the floating ELY BOOST button. On: jump in the air and you glide with endless firework thrust along your camera.",
+    Default = false,
+    Callback = function(val)
+        K.boostGui.Enabled = val
+        if not val then K.boostSet(false) end
+    end,
+})
+
+SettingsTab:Toggle({
+    Title = "Lock Elytra Boost Button",
+    Desc = "Stops the ELY BOOST button from being dragged.",
+    Default = false,
+    Callback = function(val)
+        K.boostLocked = val
+    end,
+})
+
+SettingsTab:Toggle({
+    Title = "Boost Swaps Chestplate Back",
+    Desc = "After about half a second on the ground, Elytra Boost puts your chestplate back on.",
+    Default = true,
+    Callback = function(val)
+        K.boostSwapBack = val
     end,
 })
 
@@ -5704,6 +5905,10 @@ unloadManeClient = function()
     if World.targets == K.targetsHook then World.targets = K.targetsOrig end
     if K.esStop then K.esStop(nil) end
     if K.triStop then K.triStop(nil) end
+    if K.flyOn then pcall(K.flySet, false) end
+    K.boostOn = false
+    if K.flyGui then K.flyGui:Destroy() end
+    if K.boostGui then K.boostGui:Destroy() end
     K.armorOn = false
     pcall(K.armorApply)
     K.wskinOn = false
@@ -5721,7 +5926,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
