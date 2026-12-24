@@ -624,6 +624,13 @@ end
 
 local function chainFire(tick)
     local fwSlot = getFireworkSlot()
+    if K.boostForFireworks and K.boostForFireworks(fwSlot) then
+        if K.boostThrust() then
+            EL.lastFirework = tick
+            return true
+        end
+        return false
+    end
     if not fwSlot then return false end
     local prev = Hands.inv.selected
     if prev ~= fwSlot then
@@ -1333,7 +1340,7 @@ local function startElytraChain()
     end
     local missing = {}
     if getBestMaceSlot(0) == nil then table.insert(missing, "mace (hotbar)") end
-    if not getFireworkSlot() then table.insert(missing, "fireworks (hotbar)") end
+    if not getFireworkSlot() and not (K.boostInstead or K.boostWhenOut) then table.insert(missing, "fireworks (hotbar)") end
     local worn = Hands.inv.armor and Hands.inv.armor.chest
     if not (worn and worn.id == "elytra") and not findAnySlot(function(it) return it.id == "elytra" end) then
         table.insert(missing, "elytra")
@@ -4666,7 +4673,7 @@ function K.esStart()
     end
     local missing = {}
     if not K.spearSlot() then table.insert(missing, "spear (hotbar)") end
-    if not getFireworkSlot() then table.insert(missing, "fireworks (hotbar)") end
+    if not getFireworkSlot() and not (K.boostInstead or K.boostWhenOut) then table.insert(missing, "fireworks (hotbar)") end
     local worn = Hands.inv.armor and Hands.inv.armor.chest
     if not (worn and worn.id == "elytra") and not findAnySlot(function(it) return it.id == "elytra" end) then
         table.insert(missing, "elytra")
@@ -5247,9 +5254,9 @@ K.boostGui, K.boostBtn = makeFloatBtn("ELY BOOST", function() K.boostSet(not K.b
 K.boostGui.Enabled = false
 K.boostBtn.TextSize = 11
 
-SettingsTab:Section({ Title = "Fly and Elytra Boost" })
+MainTab:Section({ Title = "Fly and Elytra Boost" })
 
-SettingsTab:Toggle({
+MainTab:Toggle({
     Title = "Fly Button",
     Desc = "Shows the floating FLY button. On: free flight, jump goes up, sneak goes down, sprint is faster.",
     Default = false,
@@ -5259,7 +5266,7 @@ SettingsTab:Toggle({
     end,
 })
 
-SettingsTab:Toggle({
+MainTab:Toggle({
     Title = "Lock Fly Button",
     Desc = "Stops the FLY button from being dragged.",
     Default = false,
@@ -5268,7 +5275,7 @@ SettingsTab:Toggle({
     end,
 })
 
-SettingsTab:Toggle({
+MainTab:Toggle({
     Title = "Elytra Boost Button",
     Desc = "Shows the floating ELY BOOST button. On: jump in the air and you glide with endless firework thrust along your camera.",
     Default = false,
@@ -5278,7 +5285,7 @@ SettingsTab:Toggle({
     end,
 })
 
-SettingsTab:Toggle({
+MainTab:Toggle({
     Title = "Lock Elytra Boost Button",
     Desc = "Stops the ELY BOOST button from being dragged.",
     Default = false,
@@ -5287,12 +5294,51 @@ SettingsTab:Toggle({
     end,
 })
 
-SettingsTab:Toggle({
+MainTab:Toggle({
     Title = "Boost Swaps Chestplate Back",
     Desc = "After about half a second on the ground, Elytra Boost puts your chestplate back on.",
     Default = true,
     Callback = function(val)
         K.boostSwapBack = val
+    end,
+})
+
+-- Elytra Boost as fireworks | chainFire (Elytra Mace, Elytra Spear) asks here first. "Instead" always uses boost thrust,
+-- "when out" only when the hotbar has no firework. Thrust is rocketTicks topped up to K.BOOST_TICKS, so it needs a glide.
+K.boostInstead = false
+K.boostWhenOut = false
+K.BOOST_TICKS = 20
+
+function K.boostThrust()
+    local st = Controller.state
+    if st and st.gliding then
+        st.rocketTicks = math.max(st.rocketTicks or 0, K.BOOST_TICKS)
+        return true
+    end
+    return false
+end
+
+function K.boostForFireworks(fwSlot)
+    return K.boostInstead == true or (K.boostWhenOut == true and not fwSlot)
+end
+
+SettingsTab:Section({ Title = "Elytra Boost As Fireworks" })
+
+SettingsTab:Toggle({
+    Title = "Use Elytra Boost Instead Of Fireworks",
+    Desc = "Elytra Mace and Elytra Spear thrust with Elytra Boost and never use a firework, even if you have some.",
+    Default = false,
+    Callback = function(val)
+        K.boostInstead = val
+    end,
+})
+
+SettingsTab:Toggle({
+    Title = "Use Elytra Boost When Fireworks Run Out",
+    Desc = "Uses fireworks while the hotbar has them, then switches to Elytra Boost thrust. Those features also start with no fireworks at all.",
+    Default = false,
+    Callback = function(val)
+        K.boostWhenOut = val
     end,
 })
 
