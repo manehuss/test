@@ -507,14 +507,15 @@ local EL = {
 -- players' head and pitch) carries the noted look instead of the real one. Camera, movement and attack packets are untouched:
 -- they read Controller.yaw and Controller.pitch, which are restored every tick. Your own third-person head is not changed.
 K.headOn = true
-K.headHold = 6
-K.headFade = 4
+K.headHold = 10
+K.headFade = 6
+K.headSelf = true
 K.head = nil
 K.headDead = false
 
 function K.headNote(yaw, pitch)
     if not K.headOn then return end
-    K.head = {look = CFrame.fromEulerAnglesYXZ(pitch, yaw, 0).LookVector, tick = Controller.tickCount}
+    K.head = {look = CFrame.fromEulerAnglesYXZ(pitch, yaw, 0).LookVector, yaw = yaw, pitch = pitch, tick = Controller.tickCount}
 end
 
 function K.headWeight()
@@ -543,6 +544,45 @@ K.netStateHook = function(p)
     return K.netStateOrig(p)
 end
 Net.state = K.netStateHook
+
+-- Head Turn on your own rig | the game poses your head from Controller.pitch and the yaw of your root part. Right after the
+-- game's step (priority Last) the pitch and root yaw are swapped for the head look, right before the next one (priority First)
+-- the real pitch goes back, so the camera, input and ticks never read the head look. Root yaw only moves the head: the body
+-- follows it only past the game's own 50 degree head limit.
+K.headSwapped = false
+K.headRealPitch = 0
+
+function K.headAngle(a, b)
+    return (b - a + math.pi) % (2 * math.pi) - math.pi
+end
+
+function K.headVisualSet()
+    if K.unloaded or not K.headOn or not K.headSelf then return end
+    local h = K.head
+    if not h or not h.yaw then return end
+    local w = K.headWeight()
+    if w <= 0 then return end
+    local realYaw = Controller.yaw
+    K.headRealPitch = Controller.pitch
+    Controller.pitch = K.headRealPitch + (h.pitch - K.headRealPitch) * w
+    K.headSwapped = true
+    local char = LP.Character
+    local root = char and char.PrimaryPart
+    if root then
+        local ang = realYaw + K.headAngle(realYaw, h.yaw) * w
+        root.CFrame = CFrame.new(root.Position) * CFrame.fromEulerAnglesYXZ(0, ang, 0)
+    end
+end
+
+function K.headVisualRestore()
+    if K.headSwapped then
+        Controller.pitch = K.headRealPitch
+        K.headSwapped = false
+    end
+end
+
+game:GetService("RunService"):BindToRenderStep("ManeHeadRestore", Enum.RenderPriority.First.Value, K.headVisualRestore)
+game:GetService("RunService"):BindToRenderStep("ManeHeadSet", Enum.RenderPriority.Last.Value, K.headVisualSet)
 
 local function silentLook(yaw, pitch)
     if savedYaw == nil then
@@ -1763,11 +1803,20 @@ SettingsTab:Toggle({
     end,
 })
 
+SettingsTab:Toggle({
+    Title = "Head Turn On My Rig",
+    Desc = "Also turns the head of your own character, the one you see in third person. Camera stays put.",
+    Default = true,
+    Callback = function(val)
+        K.headSelf = val
+    end,
+})
+
 SettingsTab:Slider({
     Title = "Head Hold (ticks)",
     Desc = "How many ticks the head stays on the aim before easing back to where you look.",
     Step = 1,
-    Value = {Min = 1, Max = 20, Default = 6},
+    Value = {Min = 1, Max = 20, Default = 10},
     Callback = function(val)
         K.headHold = math.floor(val)
     end,
@@ -4411,13 +4460,13 @@ end
 
 table.insert(Controller.beforeTick, 1, K.triggerTick)
 
--- Mace Wind Boost | holding a mace, a right click switches to wind_charge, throws it, then returns to the mace.
--- Mouse only: MouseButton2 through UserInputService. K.mwcRespectGP stays false because the game may sink its own
--- clicks; set it true if clicks on the menu fire the boost.
+-- Mace Wind Boost | holding a mace, a use press (mouse, touch button or pad, through the game's own Input) switches to
+-- wind_charge, throws it aimed at your feet, then goes back to the mace. Select and use are two separate ticks.
 K.mwcOn = false
 K.mwcDown = true
 K.mwcRespectGP = false
 K.mwcPending = nil
+K.mwcJob = nil
 K.mwcLast = -100
 
 function K.mwcHeldIsMace()
@@ -4426,44 +4475,78 @@ function K.mwcHeldIsMace()
     return def ~= nil and def.kind == "mace"
 end
 
-track(K.UIS.InputBegan:Connect(function(input, gp)
-    if not K.mwcOn or input.UserInputType ~= Enum.UserInputType.MouseButton2 then return end
-    if gp and K.mwcRespectGP then return end
-    if K.UIS:GetFocusedTextBox() then return end
+function K.mwcPress()
+    if K.unloaded or not K.mwcOn then return end
+    if K.esTarget or K.triTargetId or K.mwcJob then return end
     if not K.mwcHeldIsMace() then return end
     K.mwcPending = os.clock()
+end
+
+Input.onPressed("use", K.mwcPress)
+
+track(K.UIS.InputBegan:Connect(function(input, gp)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton2 then return end
+    if gp and K.mwcRespectGP then return end
+    if K.UIS:GetFocusedTextBox() then return end
+    K.mwcPress()
 end))
 
 function K.mwcTick(state)
-    if not K.mwcPending then return end
-    if not K.mwcOn or not state or not isAlive() or not u116_queue or os.clock() - K.mwcPending > 0.25 then
-        K.mwcPending = nil
-        return
-    end
-    if AUTO.busy() then return end
     local tick = Controller.tickCount
-    if tick - K.mwcLast < 4 then
+    local job = K.mwcJob
+    if not job then
+        if not K.mwcPending then return end
+        if not K.mwcOn or not state or not isAlive() or not u116_queue or os.clock() - K.mwcPending > 0.4 then
+            K.mwcPending = nil
+            return
+        end
+        if AUTO.busy() then return end
+        if tick - K.mwcLast < 6 then
+            K.mwcPending = nil
+            return
+        end
+        local slot = AUTO.slotById("wind_charge")
+        if not slot then
+            K.mwcPending = nil
+            notify("Mace Wind Boost", "Hotbar needs wind_charge")
+            return
+        end
+        if (Hands.cooldownFraction("wind_charge") or 0) > 0 then
+            K.mwcPending = nil
+            return
+        end
+        job = {slot = slot, prev = Hands.inv.selected, start = tick, used = false, useTick = 0}
+        K.mwcJob = job
         K.mwcPending = nil
+        K.mwcLast = tick
+    end
+    if not state or not isAlive() or not u116_queue or tick - job.start > 14 then
+        if job.prev and job.prev ~= Hands.inv.selected then
+            pendingRestoreSlot = job.prev
+            pendingRestoreTick = tick + 1
+        end
+        K.mwcJob = nil
         return
     end
-    local slot = AUTO.slotById("wind_charge")
-    if not slot then
-        K.mwcPending = nil
-        if K.notifyFn then K.notifyFn("Mace Wind Boost", "Hotbar needs wind_charge") end
-        return
-    end
-    if (Hands.cooldownFraction("wind_charge") or 0) > 0 then
-        K.mwcPending = nil
-        return
-    end
-    local prev = Hands.inv.selected
-    if prev ~= slot then u116_queue.select = slot end
     silentLook(Controller.yaw, K.mwcDown and -math.rad(89) or Controller.pitch)
-    u116_queue.uses = u116_queue.uses + 1
-    pendingRestoreSlot = prev
-    pendingRestoreTick = tick + 1
-    K.mwcLast = tick
-    K.mwcPending = nil
+    if not job.used then
+        if Hands.inv.selected ~= job.slot then
+            if not AUTO.busy() then u116_queue.select = job.slot end
+            return
+        end
+        if AUTO.busy() then return end
+        u116_queue.uses = u116_queue.uses + 1
+        job.used = true
+        job.useTick = tick
+        return
+    end
+    if tick > job.useTick then
+        if job.prev ~= job.slot then
+            pendingRestoreSlot = job.prev
+            pendingRestoreTick = tick + 1
+        end
+        K.mwcJob = nil
+    end
 end
 
 table.insert(Controller.beforeTick, 9, K.mwcTick)
@@ -4631,8 +4714,9 @@ function K.esTick(state)
     local es = K.es
     local tick = Controller.tickCount
     local dx, dz = target.feet.X - state.pos.X, target.feet.Z - state.pos.Z
+    local hdist = math.sqrt(dx * dx + dz * dz)
     local height = state.pos.Y - target.feet.Y
-    local dist3 = math.sqrt(dx * dx + dz * dz + height * height)
+    local dist3 = math.sqrt(hdist * hdist + height * height)
     local headYaw = math.atan2(-dx, -dz)
     local aimYaw, aimPitch = headYaw, 0
     local eye = Controller.eye()
@@ -4640,6 +4724,8 @@ function K.esTick(state)
         local _, ay, ap = getBestAimPointAndAngles(eye, target)
         aimYaw, aimPitch = ay, ap
     end
+    -- level flight: pitch just enough to hold the target's height, never a climb to altitude
+    local levelPitch = math.clamp(math.atan2(target.feet.Y + 1 - state.pos.Y, math.max(hdist, 8)), -0.6, 0.6)
     local chest = Hands.inv.armor and Hands.inv.armor.chest
     local wearing = chest ~= nil and chest.id == "elytra"
     local rocketActive = (state.rocketTicks or 0) > 0
@@ -4650,11 +4736,9 @@ function K.esTick(state)
             if not state.gliding then swapChestArmor(true, false) end
             return
         end
-        chainLook(headYaw, math.rad(70))
+        chainLook(headYaw, math.rad(20))
         if state.gliding then
-            es.phase = "climb"
-            es.startY = state.pos.Y
-            es.climbRockets = 0
+            es.phase = "ring"
             return
         end
         if tick - es.lastJump >= 6 then
@@ -4670,17 +4754,6 @@ function K.esTick(state)
         return
     end
 
-    if es.phase == "climb" then
-        chainLook(headYaw, math.rad(55))
-        if not rocketActive and es.climbRockets < 3 and tick - EL.lastFirework >= 8 then
-            if chainFire(tick) then es.climbRockets = es.climbRockets + 1 end
-        end
-        if state.pos.Y - es.startY >= K.ES_CLIMB or (es.climbRockets >= 3 and not rocketActive) then
-            es.phase = "ring"
-        end
-        return
-    end
-
     if es.phase == "ring" then
         K.esRelease()
         local lo, hi = K.ES_RING - K.ES_BAND, K.ES_RING + K.ES_BAND
@@ -4691,7 +4764,7 @@ function K.esTick(state)
             return
         end
         local away = dist3 < lo
-        chainLook(away and (headYaw + math.pi) or aimYaw, away and math.rad(15) or aimPitch)
+        chainLook(away and (headYaw + math.pi) or aimYaw, levelPitch)
         if not rocketActive and tick - EL.lastFirework >= 8 then chainFire(tick) end
         return
     end
@@ -4714,7 +4787,8 @@ end
 
 table.insert(Controller.beforeTick, 3, K.esTick)
 
-K.esGui, K.esBtn = makeFloatBtn("ELY SPEAR", K.esToggle, -260)
+K.esLocked = false
+K.esGui, K.esBtn = makeFloatBtn("ELY SPEAR", K.esToggle, -260, function() return K.esLocked end)
 K.esGui.Enabled = false
 K.esBtn.TextSize = 11
 
@@ -4730,7 +4804,66 @@ CombatTab:Toggle({
     end,
 })
 
+SettingsTab:Section({ Title = "Buttons" })
+
+-- Hide All Buttons | turns every floating button off and keeps what each one was; turning it off puts them all back as they were
+K.btnHidden = false
+K.btnSaved = {}
+
+function K.allBtnGuis()
+    local list = {lungeGui, elyGui, xbowGui, potionFloatGui, espGui, K.miniGui, K.webGui, K.catchGui, K.instaGui, K.esGui, K.triGui}
+    for _, kb in ipairs(keybindData) do table.insert(list, kb.gui) end
+    return list
+end
+
+function K.btnHideSet(on)
+    K.btnHidden = on
+    local list = K.allBtnGuis()
+    for i = 1, #list do
+        local g = list[i]
+        if g and g.Parent then
+            if on then
+                if K.btnSaved[g] == nil then K.btnSaved[g] = g.Enabled end
+                g.Enabled = false
+            elseif K.btnSaved[g] ~= nil then
+                g.Enabled = K.btnSaved[g]
+            end
+        end
+    end
+    if not on then K.btnSaved = {} end
+end
+
+track(game:GetService("RunService").Heartbeat:Connect(function()
+    if not K.btnHidden then return end
+    local list = K.allBtnGuis()
+    for i = 1, #list do
+        local g = list[i]
+        if g and g.Parent and g.Enabled then
+            K.btnSaved[g] = true
+            g.Enabled = false
+        end
+    end
+end))
+
+SettingsTab:Toggle({
+    Title = "Hide All Buttons",
+    Desc = "Removes every floating button from the screen. Turning it off brings each one back the way it was.",
+    Default = false,
+    Callback = function(val)
+        K.btnHideSet(val)
+    end,
+})
+
 SettingsTab:Section({ Title = "Elytra Spear" })
+
+SettingsTab:Toggle({
+    Title = "Lock Elytra Spear Button",
+    Desc = "Stops the ELY SPEAR button from being dragged.",
+    Default = false,
+    Callback = function(val)
+        K.esLocked = val
+    end,
+})
 
 SettingsTab:Slider({
     Title = "Spear Ring Distance",
@@ -4924,7 +5057,8 @@ end
 
 table.insert(Controller.beforeTick, 3, K.triTick)
 
-K.triGui, K.triBtn = makeFloatBtn("TRI SMASH", K.triToggle, -510)
+K.triLocked = false
+K.triGui, K.triBtn = makeFloatBtn("TRI SMASH", K.triToggle, -510, function() return K.triLocked end)
 K.triGui.Enabled = false
 K.triBtn.TextSize = 11
 
@@ -4941,6 +5075,15 @@ CombatTab:Toggle({
 })
 
 SettingsTab:Section({ Title = "Trident Smash" })
+
+SettingsTab:Toggle({
+    Title = "Lock Trident Smash Button",
+    Desc = "Stops the TRI SMASH button from being dragged.",
+    Default = false,
+    Callback = function(val)
+        K.triLocked = val
+    end,
+})
 
 SettingsTab:Slider({
     Title = "Trident Charge Ticks",
@@ -5004,9 +5147,17 @@ K.kfxSeen = {}
 
 function K.kfxPlay(effect, studPos, id, model)
     local ok, KF = pcall(resolveModule, Client, "Effects.KillEffects")
-    if not ok or type(KF) ~= "table" or not KF.play then return end
+    if not ok or type(KF) ~= "table" or type(KF.play) ~= "function" then
+        notify("Kill Effects", "KillEffects module not found")
+        return false
+    end
     if model and not model.Parent then model = nil end
-    pcall(KF.play, effect, studPos, id, model)
+    local ok2, err = pcall(KF.play, effect, studPos, id, model)
+    if not ok2 then
+        notify("Kill Effects", tostring(err):sub(1, 90))
+        return false
+    end
+    return true
 end
 
 function K.kfxTick(state)
@@ -5025,17 +5176,25 @@ end
 table.insert(Controller.beforeTick, 9, K.kfxTick)
 
 Net.on("killed", function(p)
-    if K.unloaded or not K.kfxOn or type(p) ~= "table" then return end
-    local rec = K.kfxSeen[tostring(p.victim or ""):lower()]
+    if K.unloaded or not K.kfxOn then return end
+    local victim = type(p) == "table" and tostring(p.victim or ""):lower() or ""
+    local rec = K.kfxSeen[victim]
     if not rec then
-        local me = Controller.state and Controller.state.pos
         local newest = -1
         for _, r in pairs(K.kfxSeen) do
-            if r.t > newest and me and (r.feet - me).Magnitude < 20 then rec, newest = r, r.t end
+            if r.t > newest then rec, newest = r, r.t end
         end
+        if rec and Controller.tickCount - rec.t > 100 then rec = nil end
     end
-    if not rec then return end
-    K.kfxPlay(K.kfxName, (rec.feet + Vector3.new(0, rec.height * 0.5, 0)) * Config.BLOCK, rec.id, rec.model)
+    local pos
+    if rec then
+        pos = (rec.feet + Vector3.new(0, rec.height * 0.5, 0)) * Config.BLOCK
+    else
+        local eye = Controller.eye()
+        if not eye then return end
+        pos = (eye + Controller.look() * 4 - Vector3.new(0, 1.5, 0)) * Config.BLOCK
+    end
+    K.kfxPlay(K.kfxName, pos, rec and rec.id, rec and rec.model)
 end)
 
 -- Weapon skins | sets the WSkins attribute the game's WeaponSkinFX reads from your character. The attribute is local to your
@@ -5130,7 +5289,6 @@ end
 
 function K.slowTick()
     K.wskinApply()
-    K.skinApply()
     if K.armorOn or K.armorFrame then K.armorApply() end
 end
 
@@ -5138,6 +5296,13 @@ task.spawn(function()
     while not K.unloaded do
         pcall(K.slowTick)
         task.wait(0.5)
+    end
+end)
+
+task.spawn(function()
+    while not K.unloaded do
+        pcall(K.skinApply)
+        task.wait(0.1)
     end
 end)
 
@@ -5231,6 +5396,14 @@ do
     end
 end
 
+task.spawn(function()
+    local urls = {}
+    for _, v in pairs(K.skinData or {}) do
+        if type(v) == "table" and v.tex then table.insert(urls, v.tex) end
+    end
+    if #urls > 0 then pcall(function() game:GetService("ContentProvider"):PreloadAsync(urls) end) end
+end)
+
 VisualTab:Toggle({
     Title = "Skin Changer",
     Desc = "Wears the skin picked below (or the custom texture). Local only.",
@@ -5254,6 +5427,7 @@ if #K.skinNames > 0 then
                 K.skinAttr = val
                 K.skinSlim = v.slim == true
             end
+            pcall(K.skinApply)
         end,
     })
 end
@@ -5268,6 +5442,7 @@ VisualTab:Input({
         if digits then
             K.skinTex = "rbxassetid://" .. digits
             K.skinAttr = nil
+            pcall(K.skinApply)
         end
     end,
 })
@@ -5522,6 +5697,10 @@ end))
 
 unloadManeClient = function()
     K.unloaded = true
+    pcall(K.headVisualRestore)
+    pcall(function() game:GetService("RunService"):UnbindFromRenderStep("ManeHeadSet") end)
+    pcall(function() game:GetService("RunService"):UnbindFromRenderStep("ManeHeadRestore") end)
+    if K.btnHidden then pcall(K.btnHideSet, false) end
     if World.targets == K.targetsHook then World.targets = K.targetsOrig end
     if K.esStop then K.esStop(nil) end
     if K.triStop then K.triStop(nil) end
