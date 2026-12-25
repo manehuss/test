@@ -365,12 +365,12 @@ local function onPreTick(state)
     end
 
     if not Cfg.AutoMace and not elytraTargetId and not K.triTargetId then return end
-    local reach = Config.REACH
+    local reach = K.reach and K.reach(Config.REACH) or Config.REACH
     local hasMace = getBestMaceSlot(state.fallDistance) ~= nil
     if not hasMace then return end
 
     if Cfg.MaceElytraDive and state.gliding and state.fallDistance > 2.0 then
-        local diveTarget = getClosestTarget(reach + 2.5, 360)
+        local diveTarget = getClosestTarget(reach + (K.DIVE_LEAD or 2.5), 360)
         if diveTarget then
             if swapChestArmor(false, true) then return end
         end
@@ -481,8 +481,8 @@ end
 
 
 local EL = {
-    height = 9,
-    maxRockets = 1,
+    height = 14,
+    maxRockets = 2,
     swapRange = 16,
     climbPitch = math.rad(60),
     pickRange = 200,
@@ -533,6 +533,7 @@ end
 
 K.netStateOrig = Net.state
 K.netStateHook = function(p)
+    if K.smallHit and not K.unloaded and type(p) == "table" then p.spin = math.max(p.spin or 0, 2) end
     local h = K.head
     if K.headOn and not K.headDead and h and type(p) == "table" and typeof(p.l) == "Vector3" and h.tick ~= Controller.tickCount then
         local w = K.headWeight()
@@ -735,6 +736,7 @@ local function onElytraChainTick(state)
 
     if EL.phase == "aim" then
         chainLook(aimYaw, aimPitch)
+        if dist3 <= K.STRIKE_RANGE then K.govern(state, K.STRIKE_CAP) end
         if not wearingElytra then
             swapChestArmor(true, false)
             return
@@ -746,7 +748,7 @@ local function onElytraChainTick(state)
             end
             return
         end
-        if not rocketActive and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
+        if not rocketActive and dist3 > K.STRIKE_RANGE and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
             if chainFire(tick) then EL.aimRockets = EL.aimRockets + 1 end
         end
         if dist3 <= EL.swapRange then EL.phase = "strike" end
@@ -754,11 +756,12 @@ local function onElytraChainTick(state)
     end
 
     chainLook(aimYaw, aimPitch)
+    if dist3 <= K.STRIKE_RANGE then K.govern(state, K.STRIKE_CAP) end
     if dist3 > EL.swapRange + 12 then
         EL.phase = "aim"
         return
     end
-    if state.gliding and wearingElytra and not rocketActive and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
+    if state.gliding and wearingElytra and not rocketActive and dist3 > K.STRIKE_RANGE and EL.aimRockets < EL.aimRocketsMax and tick - EL.lastFirework >= 8 then
         if chainFire(tick) then EL.aimRockets = EL.aimRockets + 1 end
     end
     if wearingElytra and swapChestArmor(false, false) then EL.swapTick = tick end
@@ -799,6 +802,7 @@ local function doLunge()
             Hands.select(spearSlot)
             Input.setVirtual("attack", true)
             Input.setVirtual("attack", false)
+            if K.lungeFx then K.lungeFx() end
             task.wait(K.lunge_speed)
             Hands.select(windSlot)
         end)
@@ -3711,6 +3715,26 @@ local function startXbowCart()
     else
         side = Vector3.new(0, 0, toPlayer.Z >= 0 and 1 or -1)
     end
+    -- standing diagonal: the player side fire cell sits on the eye to cart line and blocks every aim point, so pick the
+    -- placeable side that is farthest from that line instead
+    local ax, az = math.abs(toPlayer.X), math.abs(toPlayer.Z)
+    if math.min(ax, az) > 0.55 * math.max(ax, az) then
+        local cartXZ = Vector3.new(hit.cell.X + 0.5, 0, hit.cell.Z + 0.5)
+        local eyeXZ = Vector3.new(eye.X, 0, eye.Z)
+        local ab = cartXZ - eyeXZ
+        local bestSide, bestScore = nil, -1
+        for _, cand in ipairs({Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1)}) do
+            local center = cartXZ + cand
+            local ground = World.blockRay(Vector3.new(center.X, hit.cell.Y + 1.5, center.Z), Vector3.new(0, -1, 0), 1.2, {"Solid"})
+            local wall = World.blockRay(Vector3.new(cartXZ.X, hit.cell.Y + 1.5, cartXZ.Z), cand, 0.9, {"Solid"})
+            if ground and not wall then
+                local t = math.clamp((center - eyeXZ):Dot(ab) / math.max(ab:Dot(ab), 1e-6), 0, 1)
+                local score = (center - (eyeXZ + ab * t)).Magnitude
+                if score > bestScore then bestSide, bestScore = cand, score end
+            end
+        end
+        if bestSide then side = bestSide end
+    end
     lastCartSlot = cartSlot
     xbowJob = {
         steps = steps,
@@ -4778,6 +4802,7 @@ function K.esTick(state)
 
     -- charge: spear in hand, use held, aimed at the target
     chainLook(aimYaw, aimPitch)
+    K.govern(state, K.SPEAR_CAP)
     if pendingRestoreSlot ~= nil or AUTO.busy() then return end
     if Hands.inv.selected ~= spearSlot then
         u116_queue.select = spearSlot
@@ -5234,6 +5259,7 @@ function K.boostTick(state)
     end
     K.boostGround = 0
     if state.gliding then
+        if Cfg.AutoMace and getClosestTarget(K.STRIKE_RANGE, 360) then return end
         state.rocketTicks = math.max(state.rocketTicks or 0, 2)
         return
     end
@@ -5909,6 +5935,222 @@ task.delay(1.5, function()
 end)
 pcall(K.btnClampAll)
 
+-- Hit fixes | closing in at rocket speed (1.5 blocks a tick) is why the mace and spear swings went past the target: the server sees you
+-- late and far. Inside K.STRIKE_RANGE blocks the sideways speed is capped (the rocket tops out at 1.5) and the thrust stops.
+-- The Elytra Mace chain, the spear charge and Auto Mace while gliding all use it. Up and down speed is left alone.
+K.STRIKE_RANGE = 16
+K.STRIKE_CAP = 0.9
+K.SPEAR_CAP = 1.1
+K.DIVE_LEAD = 6
+
+function K.govern(state, cap)
+    local v = state.vel
+    local h = math.sqrt(v.X * v.X + v.Z * v.Z)
+    if h > cap then
+        local k = cap / h
+        state.vel = Vector3.new(v.X * k, v.Y, v.Z * k)
+    end
+    state.rocketTicks = 0
+end
+
+function K.governTick(state)
+    if not Cfg.AutoMace or elytraTargetId or K.triTargetId or K.esTarget then return end
+    if not state or not isAlive() or not state.gliding then return end
+    if getClosestTarget(K.STRIKE_RANGE, 360) then K.govern(state, K.STRIKE_CAP) end
+end
+
+table.insert(Controller.beforeTick, 6, K.governTick)
+
+SettingsTab:Section({ Title = "Mace and Spear Hits" })
+
+SettingsTab:Slider({
+    Title = "Slowdown Range",
+    Desc = "Blocks from the target where your sideways speed is capped and the boost thrust stops. Elytra Mace, spear charge and Auto Mace while gliding.",
+    Step = 1,
+    Value = {Min = 8, Max = 30, Default = 16},
+    Callback = function(val)
+        K.STRIKE_RANGE = math.floor(val)
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Mace Speed Cap (tenths of a block per tick)",
+    Desc = "9 is 0.9 blocks a tick. Higher is faster but misses more.",
+    Step = 1,
+    Value = {Min = 4, Max = 15, Default = 9},
+    Callback = function(val)
+        K.STRIKE_CAP = val / 10
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Spear Speed Cap (tenths of a block per tick)",
+    Desc = "11 is 1.1 blocks a tick, used while the spear charge is held.",
+    Step = 1,
+    Value = {Min = 4, Max = 15, Default = 11},
+    Callback = function(val)
+        K.SPEAR_CAP = val / 10
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Elytra Mace Height",
+    Desc = "Blocks above the target the chain climbs to before it dives. Higher is more mace damage.",
+    Step = 1,
+    Value = {Min = 8, Max = 40, Default = 14},
+    Callback = function(val)
+        EL.height = math.floor(val)
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Auto Mace Dive Lead",
+    Desc = "Blocks past reach where a gliding Auto Mace starts the dive that takes the elytra off.",
+    Step = 1,
+    Value = {Min = 2, Max = 12, Default = 6},
+    Callback = function(val)
+        K.DIVE_LEAD = math.floor(val)
+    end,
+})
+
+-- Aimbot | moves the real camera (yaw and pitch) toward the best aim point of the player closest to your crosshair, inside the
+-- radius and the angle. Speed is the share of the gap closed each tick. Not used while a chain feature is running.
+K.aimOn = false
+K.aimRadius = 30
+K.aimSpeed = 30
+K.aimAngle = 45
+
+function K.aimTick(state)
+    if not K.aimOn or not state or not isAlive() then return end
+    if elytraTargetId or K.esTarget or K.triTargetId then return end
+    local eye = Controller.eye()
+    if not eye then return end
+    local look = Controller.look()
+    local bestAng, bestYaw, bestPitch = math.rad(K.aimAngle), nil, nil
+    for _, t in ipairs(World.targets()) do
+        if t.model and t.feet then
+            local d = (t.feet - state.pos).Magnitude
+            if d <= K.aimRadius then
+                local _, ay, ap = getBestAimPointAndAngles(eye, t)
+                local dir = CFrame.fromEulerAnglesYXZ(ap, ay, 0).LookVector
+                local ang = math.acos(math.clamp(look:Dot(dir), -1, 1))
+                if ang <= bestAng then
+                    local wall = World.blockRay(eye, dir, d, {"Solid"})
+                    if not wall or wall.dist >= d - 1.5 then
+                        bestAng, bestYaw, bestPitch = ang, ay, ap
+                    end
+                end
+            end
+        end
+    end
+    if not bestYaw then return end
+    local a = math.clamp(K.aimSpeed / 100, 0.02, 1)
+    Controller.yaw = Controller.yaw + K.headAngle(Controller.yaw, bestYaw) * a
+    Controller.pitch = math.clamp(Controller.pitch + (bestPitch - Controller.pitch) * a, -1.5, 1.5)
+end
+
+table.insert(Controller.beforeTick, 1, K.aimTick)
+
+CombatTab:Section({ Title = "Aimbot" })
+
+CombatTab:Toggle({
+    Title = "Aimbot",
+    Desc = "Turns your camera toward the player closest to your crosshair, inside the radius and angle below.",
+    Default = false,
+    Callback = function(val)
+        K.aimOn = val
+    end,
+})
+
+CombatTab:Slider({
+    Title = "Aimbot Radius",
+    Desc = "Blocks. Players farther than this are ignored.",
+    Step = 1,
+    Value = {Min = 5, Max = 120, Default = 30},
+    Callback = function(val)
+        K.aimRadius = math.floor(val)
+    end,
+})
+
+CombatTab:Slider({
+    Title = "Aimbot Speed",
+    Desc = "How much of the gap to the player is closed each tick. 100 snaps, low is smooth.",
+    Step = 1,
+    Value = {Min = 1, Max = 100, Default = 30},
+    Callback = function(val)
+        K.aimSpeed = math.floor(val)
+    end,
+})
+
+CombatTab:Slider({
+    Title = "Aimbot Angle",
+    Desc = "Degrees. A player must be within this angle of your crosshair to be targeted.",
+    Step = 1,
+    Value = {Min = 5, Max = 180, Default = 45},
+    Callback = function(val)
+        K.aimAngle = math.floor(val)
+    end,
+})
+
+-- Lunge FX | the game's own lunge sound plays when the LUNGE button fires, and K.lungeBoost adds sideways speed along your look
+K.lungeSoundOn = true
+K.lungeSoundId = 140365441301368
+K.lungeBoost = 0
+
+function K.lungeFx()
+    if K.lungeSoundOn then
+        local snd = Instance.new("Sound")
+        snd.SoundId = "rbxassetid://" .. K.lungeSoundId
+        snd.Volume = 1
+        snd.Parent = game:GetService("SoundService")
+        snd:Play()
+        game:GetService("Debris"):AddItem(snd, 4)
+    end
+    if K.lungeBoost > 0 then
+        local st = Controller.state
+        if st then
+            local yaw = Controller.yaw
+            st.vel = st.vel + Vector3.new(-math.sin(yaw), 0, -math.cos(yaw)) * K.lungeBoost
+        end
+    end
+end
+
+SettingsTab:Section({ Title = "Lunge Sound and Speed" })
+
+SettingsTab:Toggle({
+    Title = "Lunge Sound",
+    Desc = "Plays the whoosh when the LUNGE button fires.",
+    Default = true,
+    Callback = function(val)
+        K.lungeSoundOn = val
+    end,
+})
+
+SettingsTab:Slider({
+    Title = "Lunge Speed Boost (tenths of a block per tick)",
+    Desc = "Extra forward speed on top of the game's own lunge. 0 is off, 10 adds a full block a tick.",
+    Step = 1,
+    Value = {Min = 0, Max = 20, Default = 0},
+    Callback = function(val)
+        K.lungeBoost = val / 10
+    end,
+})
+
+-- Small Hitbox | the state packet carries spin, and the shared Physics.height uses the short glide height whenever spin is above
+-- zero, so you walk normally while the hitbox stays the glide size. Only the packet is changed, your own camera and eye are not.
+K.smallHit = false
+
+SettingsTab:Section({ Title = "Small Hitbox" })
+
+SettingsTab:Toggle({
+    Title = "Small Hitbox",
+    Desc = "Keeps your hitbox at the short glide size while you walk normally. Others may see the spin pose.",
+    Default = false,
+    Callback = function(val)
+        K.smallHit = val
+    end,
+})
+
 -- Armor HUD | moves the game's own ArmorStatus frame (the durability numbers) into a gui of its own, so it stays up
 -- even with the rest of the HUD hidden. Turning it off puts the frame back where it was.
 K.armorOn = false
@@ -6538,6 +6780,8 @@ unloadManeClient = function()
     if World.targets == K.targetsHook then World.targets = K.targetsOrig end
     if K.esStop then K.esStop(nil) end
     if K.triStop then K.triStop(nil) end
+    K.aimOn = false
+    K.smallHit = false
     K.srvOn = false
     pcall(K.fogApply, false)
     pcall(K.rainApply, false)
@@ -6563,7 +6807,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.aimTick or list[i] == K.governTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
