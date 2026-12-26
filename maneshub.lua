@@ -1087,12 +1087,14 @@ local function createESP(player)
     rowLayout.Parent = row
 
     local nameLabel = espLine(stack, 4, 14, true)
+    local wantedLabel = espLine(stack, 5, 13, true)
 
     activeESP[player] = holder
     espParts[player] = {
         head = head,
         scale = scale,
         nameLabel = nameLabel,
+        wantedLabel = wantedLabel,
         role = role,
         rolePill = rolePill,
         heartsRow = heartsRow,
@@ -4838,14 +4840,20 @@ CombatTab:Toggle({
 
 SettingsTab:Section({ Title = "Buttons" })
 
--- Hide All Buttons | turns every floating button off and keeps what each one was; turning it off puts them all back as they were
+-- Hide All Buttons | every floating button goes fully transparent but stays exactly where it is, so a tap or drag on its spot
+-- still works. Nothing is moved or reset. Turning it off puts the look back.
 K.btnHidden = false
-K.btnSaved = {}
+K.btnVis = setmetatable({}, {__mode = "k"})
 
-function K.allBtnGuis()
-    local list = {potionFloatGui}
-    for _, reg in pairs(K.floatReg) do table.insert(list, reg.gui) end
-    for _, kb in ipairs(keybindData) do table.insert(list, kb.gui) end
+function K.allBtns()
+    local list = {potionFloatBtn}
+    for _, reg in pairs(K.floatReg) do table.insert(list, reg.btn) end
+    for _, kb in ipairs(keybindData) do
+        if kb.gui then
+            local b = kb.gui:FindFirstChildOfClass("TextButton")
+            if b then table.insert(list, b) end
+        end
+    end
     return list
 end
 
@@ -4867,41 +4875,55 @@ function K.btnResetPositions()
     K.autosaveDirty = true
 end
 
-function K.btnHideSet(on)
-    K.btnHidden = on
-    local list = K.allBtnGuis()
-    for i = 1, #list do
-        local g = list[i]
-        if g and g.Parent then
-            if on then
-                if K.btnSaved[g] == nil then K.btnSaved[g] = g.Enabled end
-                g.Enabled = false
-            elseif K.btnSaved[g] ~= nil then
-                g.Enabled = K.btnSaved[g]
+function K.btnVisSet(btn, hide)
+    if not btn or not btn.Parent then return end
+    local items = {btn}
+    for _, d in ipairs(btn:GetDescendants()) do table.insert(items, d) end
+    for _, o in ipairs(items) do
+        local props
+        if o:IsA("TextButton") or o:IsA("TextLabel") then
+            props = {"BackgroundTransparency", "TextTransparency", "TextStrokeTransparency"}
+        elseif o:IsA("ImageLabel") or o:IsA("ImageButton") then
+            props = {"BackgroundTransparency", "ImageTransparency"}
+        elseif o:IsA("Frame") then
+            props = {"BackgroundTransparency"}
+        elseif o:IsA("UIStroke") then
+            props = {"Transparency"}
+        end
+        if props then
+            local saved = K.btnVis[o]
+            if hide then
+                if not saved then
+                    saved = {}
+                    for _, pr in ipairs(props) do saved[pr] = o[pr] end
+                    K.btnVis[o] = saved
+                end
+                for _, pr in ipairs(props) do o[pr] = 1 end
+            elseif saved then
+                for pr, v in pairs(saved) do o[pr] = v end
+                K.btnVis[o] = nil
             end
         end
     end
-    if not on then
-        K.btnSaved = {}
-        K.btnResetPositions()
-    end
 end
 
-track(game:GetService("RunService").Heartbeat:Connect(function()
-    if not K.btnHidden then return end
-    local list = K.allBtnGuis()
-    for i = 1, #list do
-        local g = list[i]
-        if g and g.Parent and g.Enabled then
-            K.btnSaved[g] = true
-            g.Enabled = false
+function K.btnHideSet(on)
+    K.btnHidden = on
+    for _, b in ipairs(K.allBtns()) do pcall(K.btnVisSet, b, on) end
+end
+
+task.spawn(function()
+    while not K.unloaded do
+        task.wait(0.2)
+        if K.btnHidden then
+            for _, b in ipairs(K.allBtns()) do pcall(K.btnVisSet, b, true) end
         end
     end
-end))
+end)
 
 SettingsTab:Toggle({
     Title = "Hide All Buttons",
-    Desc = "Removes every floating button from the screen. Turning it off brings each one back and puts every button at its default spot.",
+    Desc = "Makes every floating button invisible but leaves it where you put it, so you can still tap and drag it. Turning it off shows them again. Nothing is reset.",
     Default = false,
     Callback = function(val)
         K.btnHideSet(val)
@@ -5235,6 +5257,8 @@ K.boostSwapBack = true
 K.boostLocked = false
 K.boostGround = 0
 K.boostLastJump = -100
+K.boostPct = 100
+K.BOOST_MAX = 4
 
 function K.boostSet(on)
     if on == K.boostOn then return end
@@ -5259,8 +5283,13 @@ function K.boostTick(state)
     end
     K.boostGround = 0
     if state.gliding then
-        if Cfg.AutoMace and getClosestTarget(K.STRIKE_RANGE, 360) then return end
+        if K.govOn and Cfg.AutoMace and getClosestTarget(K.STRIKE_RANGE, 360) then return end
         state.rocketTicks = math.max(state.rocketTicks or 0, 2)
+        if K.boostPct > 100 then
+            local extra = (K.boostPct - 100) / 100 * 0.15
+            local nv = state.vel + Controller.look() * extra
+            if nv.Magnitude <= K.BOOST_MAX then state.vel = nv end
+        end
         return
     end
     if not wearing then
@@ -5318,6 +5347,16 @@ MainTab:Toggle({
     Default = false,
     Callback = function(val)
         K.boostLocked = val
+    end,
+})
+
+MainTab:Slider({
+    Title = "Elytra Boost Speed (percent)",
+    Desc = "100 is the plain firework thrust, 1.5 blocks a tick. Above that adds extra forward speed along your camera while you glide, capped at 4 blocks a tick.",
+    Step = 5,
+    Value = {Min = 100, Max = 300, Default = 100},
+    Callback = function(val)
+        K.boostPct = val
     end,
 })
 
@@ -5490,7 +5529,7 @@ K.bounties = {}
 K.bountyRemote = {}
 K.bountyUrl = ""
 K.bountySeen = {}
-K.bountyForm = {who = "", reason = "", price = 0}
+K.bountyForm = {who = "", reason = "", price = ""}
 
 do
     local saved = loadFromFile("bounties")
@@ -5541,7 +5580,7 @@ function K.bountyFetch()
     local list = {}
     for _, b in ipairs(data) do
         if type(b) == "table" and (b.user or b.id) then
-            table.insert(list, {user = b.user, id = tonumber(b.id), reason = tostring(b.reason or ""), price = tonumber(b.price) or 0})
+            table.insert(list, {user = b.user, id = tonumber(b.id), reason = tostring(b.reason or ""), price = b.price ~= nil and tostring(b.price) or ""})
         end
     end
     K.bountyRemote = list
@@ -5653,10 +5692,10 @@ if ROLE.isOwner() then
 
     K.BountyTab:Input({
         Title = "Price",
-        Placeholder = "5000",
+        Placeholder = "5000 or a Netherite set",
         Value = "",
         Callback = function(text)
-            K.bountyForm.price = tonumber((tostring(text or ""):gsub("[^%d%.]", ""))) or 0
+            K.bountyForm.price = tostring(text or "")
         end,
     })
 
@@ -5666,7 +5705,7 @@ if ROLE.isOwner() then
             local f = K.bountyForm
             local who = f.who:gsub("^%s+", "")
             who = who:gsub("%s+$", "")
-            if who == "" or f.price <= 0 then
+            if who == "" or f.price:gsub("%s", "") == "" then
                 notify("Bounty", "Player and a price are needed")
                 return
             end
@@ -5938,12 +5977,14 @@ pcall(K.btnClampAll)
 -- Hit fixes | closing in at rocket speed (1.5 blocks a tick) is why the mace and spear swings went past the target: the server sees you
 -- late and far. Inside K.STRIKE_RANGE blocks the sideways speed is capped (the rocket tops out at 1.5) and the thrust stops.
 -- The Elytra Mace chain, the spear charge and Auto Mace while gliding all use it. Up and down speed is left alone.
+K.govOn = false
 K.STRIKE_RANGE = 16
 K.STRIKE_CAP = 0.9
 K.SPEAR_CAP = 1.1
 K.DIVE_LEAD = 6
 
 function K.govern(state, cap)
+    if not K.govOn then return end
     local v = state.vel
     local h = math.sqrt(v.X * v.X + v.Z * v.Z)
     if h > cap then
@@ -5962,6 +6003,15 @@ end
 table.insert(Controller.beforeTick, 6, K.governTick)
 
 SettingsTab:Section({ Title = "Mace and Spear Hits" })
+
+SettingsTab:Toggle({
+    Title = "Slow Down Near Target",
+    Desc = "Caps your sideways speed and stops the boost thrust close to the target, so mace and spear swings land instead of flying past. Off by default because it makes the elytra slower. Turn it on if your hits miss.",
+    Default = false,
+    Callback = function(val)
+        K.govOn = val
+    end,
+})
 
 SettingsTab:Slider({
     Title = "Slowdown Range",
@@ -6148,6 +6198,68 @@ SettingsTab:Toggle({
     Default = false,
     Callback = function(val)
         K.smallHit = val
+    end,
+})
+
+-- Wanted on ESP | a player on the bounty list gets a red WANTED line under their ESP name with the price and reason
+function K.bountyOfPlayer(plr)
+    for _, b in ipairs(K.bountyList()) do
+        if K.bountyMatchPlayer(b, plr) then return b end
+    end
+    return nil
+end
+
+function K.richSafe(text)
+    text = tostring(text):gsub("&", "&amp;")
+    text = text:gsub("<", "&lt;")
+    return (text:gsub(">", "&gt;"))
+end
+
+task.spawn(function()
+    while not K.unloaded do
+        for plr, parts in pairs(espParts) do
+            local label = parts.wantedLabel
+            if label and label.Parent then
+                local b = K.bountyOfPlayer(plr)
+                local text = ""
+                if b then
+                    text = '<font color="#ff3030">WANTED</font> ' .. K.richSafe(b.price) .. ' | ' .. K.richSafe(b.reason)
+                end
+                if label.Text ~= text then label.Text = text end
+            end
+        end
+        task.wait(1)
+    end
+end)
+
+-- Walk Speed | scales your sideways speed a little each tick while you walk on the ground, tuned for the usual ground friction so
+-- 200 percent lands near double the normal pace. Capped at K.WALK_CAP blocks a tick. 100 is off.
+K.walkPct = 100
+K.WALK_CAP = 0.9
+
+function K.walkTick(state)
+    if K.walkPct <= 100 or not state or not isAlive() then return end
+    if not state.onGround or state.flying or state.gliding or (state.spinTicks or 0) > 0 then return end
+    local v = state.vel
+    local h = math.sqrt(v.X * v.X + v.Z * v.Z)
+    if h < 0.02 then return end
+    local g = (1 - 0.454 / (K.walkPct / 100)) / 0.546
+    local nh = math.min(h * g, K.WALK_CAP)
+    if nh > h then
+        local k = nh / h
+        state.vel = Vector3.new(v.X * k, v.Y, v.Z * k)
+    end
+end
+
+table.insert(Controller.beforeTick, 7, K.walkTick)
+
+MainTab:Slider({
+    Title = "Walk Speed (percent)",
+    Desc = "Faster walking on the ground. 100 is normal and off, 200 is about double. The server may pull you back if it is set too high.",
+    Step = 5,
+    Value = {Min = 100, Max = 300, Default = 100},
+    Callback = function(val)
+        K.walkPct = val
     end,
 })
 
@@ -6807,7 +6919,7 @@ unloadManeClient = function()
     connections = {}
     for _, list in ipairs({Controller.beforeTick, Controller.onTick}) do
         for i = #list, 1, -1 do
-            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.aimTick or list[i] == K.governTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
+            if list[i] == onPreTick or list[i] == onPostTick or list[i] == onShieldTick or list[i] == onElytraChainTick or list[i] == onXbowTick or list[i] == onTotemTick or list[i] == AUTO.pearl or list[i] == AUTO.gapple or list[i] == AUTO.web or list[i] == AUTO.catch or list[i] == K.breachTick or list[i] == K.breachArm or list[i] == K.potionAimTick or list[i] == K.hitboxAssist or list[i] == K.triggerTick or list[i] == K.mwcTick or list[i] == K.esTick or list[i] == K.walkTick or list[i] == K.aimTick or list[i] == K.governTick or list[i] == K.flyTick or list[i] == K.boostTick or list[i] == K.triTick or list[i] == K.kfxTick or list[i] == AUTO.escape or list[i] == AURA.tick then table.remove(list, i) end
         end
     end
     stopElytraChain()
