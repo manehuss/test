@@ -1582,20 +1582,30 @@ function UI:CreateWindow(opts)
     }, SideDivider)
 
     local Header = mk("Frame", { Size = UDim2.new(1, 0, 0, 84), BackgroundTransparency = 1 }, Sidebar)
+    local logoX = 22
+    if opts.Icon then
+        local logoIcon = mk("ImageLabel", {
+            Size = UDim2.fromOffset(26, 26),
+            Position = UDim2.fromOffset(22, 23),
+            BackgroundTransparency = 1,
+            ImageColor3 = Theme.Accent,
+        }, Header)
+        if setIcon(logoIcon, opts.Icon) then logoX = 56 else logoIcon:Destroy() end
+    end
     mk("TextLabel", {
-        Size = UDim2.new(1, -22, 0, 44),
-        Position = UDim2.fromOffset(22, 14),
+        Size = UDim2.new(1, -logoX, 0, 44),
+        Position = UDim2.fromOffset(logoX, 14),
         BackgroundTransparency = 1,
         Text = winTitle,
         Font = Fonts.Bold,
-        TextSize = 26,
+        TextSize = logoX > 22 and 22 or 26,
         TextColor3 = Theme.Accent,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
     }, Header)
     mk("TextLabel", {
-        Size = UDim2.new(1, -22, 0, 12),
-        Position = UDim2.fromOffset(22, 58),
+        Size = UDim2.new(1, -logoX, 0, 12),
+        Position = UDim2.fromOffset(logoX, 58),
         BackgroundTransparency = 1,
         Text = winAuthor ~= "" and ("BY " .. winAuthor:upper()) or "",
         Font = Fonts.Medium,
