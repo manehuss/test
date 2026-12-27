@@ -1294,7 +1294,6 @@ local Theme = {
     Border       = Color3.fromRGB(38, 38, 42),
     BorderLight  = Color3.fromRGB(60, 60, 65),
     ToggleOff    = Color3.fromRGB(42, 42, 46),
-    Danger       = Color3.fromRGB(235, 80, 80),
     Success      = Color3.fromRGB(100, 220, 140),
 }
 
@@ -1394,6 +1393,8 @@ function UI:CreateWindow(opts)
     local winAuthor = tostring(opts.Author or "")
     local toggleKey = opts.ToggleKey or Enum.KeyCode.RightShift
     local guiName = "ManeClientUI"
+
+    Theme.Accent = Color3.fromRGB(255, 255, 255)
 
     local conns = {}
     local destroyed = false
@@ -1855,8 +1856,15 @@ function UI:CreateWindow(opts)
             tween(t.navBar, Spring, { Size = on and UDim2.new(0, 2, 0.55, 0) or UDim2.new(0, 0, 0.55, 0) })
             tween(t.navStroke, Spring, { Transparency = on and 0 or 1 })
         end
-        PageTitle.Text = tab.title
-        PageSubtitle.Text = tab.desc
+        tween(PageTitle, Quick, { TextTransparency = 1 })
+        tween(PageSubtitle, Quick, { TextTransparency = 1 })
+        task.delay(0.12, function()
+            if destroyed or activeTab ~= tab then return end
+            PageTitle.Text = tab.title
+            PageSubtitle.Text = tab.desc
+            tween(PageTitle, Spring, { TextTransparency = 0 })
+            tween(PageSubtitle, Spring, { TextTransparency = 0 })
+        end)
     end
 
     local function newCard(tab, title)
@@ -2232,16 +2240,16 @@ function UI:CreateWindow(opts)
             BackgroundTransparency = 1,
             LayoutOrder = nextOrder(body),
         }, body)
-        mk("UISizeConstraint", { MinSize = Vector2.new(0, 30) }, row)
-        local _, t, d = infoBlock(row, o.Title, o.Desc, -176)
+        mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, row)
+        local info, t, d = infoBlock(row, o.Title, o.Desc, 0)
+        info.LayoutOrder = 1
 
         local btn = mk("TextButton", {
-            Size = UDim2.fromOffset(164, 26),
-            AnchorPoint = Vector2.new(1, 0),
-            Position = UDim2.new(1, 0, 0, -2),
+            Size = UDim2.new(1, 0, 0, 28),
             BackgroundColor3 = Theme.PanelLight,
             Text = "",
             AutoButtonColor = false,
+            LayoutOrder = 2,
         }, row)
         corner(btn, 6)
         stroke(btn, Theme.Border)
@@ -2257,7 +2265,7 @@ function UI:CreateWindow(opts)
             TextTruncate = Enum.TextTruncate.AtEnd,
         }, btn)
         mk("TextLabel", {
-            Size = UDim2.fromOffset(20, 26),
+            Size = UDim2.fromOffset(20, 28),
             Position = UDim2.new(1, -22, 0, 0),
             BackgroundTransparency = 1,
             Text = "v",
@@ -2630,7 +2638,6 @@ function UI:CreateWindow(opts)
             t.nav.Visible = (q == "") or (t.title:lower():find(q, 1, true) ~= nil)
         end
     end))
-
     function Win:Dialog(o)
         o = type(o) == "table" and o or {}
         local backdrop = mk("TextButton", {
@@ -2734,7 +2741,7 @@ function UI:CreateWindow(opts)
     local floatPx = isMobile and 48 or 44
     FloatBtn = mk("TextButton", {
         Size = UDim2.fromOffset(floatPx, floatPx),
-        Position = isMobile and UDim2.new(0, 20, 1, -(floatPx + 20)) or UDim2.fromOffset(20, 200),
+        Position = UDim2.new(0.5, -math.floor(floatPx / 2), 0, 12),
         BackgroundColor3 = Theme.Background,
         Text = "M",
         Font = Fonts.Bold,
